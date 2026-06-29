@@ -1,0 +1,1391 @@
+/**
+ * app.js — 主应用逻辑
+ * 路由、页面渲染、事件处理
+ */
+
+// ═══════════════════════════════════════════
+//  全局状态
+// ═══════════════════════════════════════════
+const State = {
+  currentPage: 'home',
+  currentDive: null,       // 正在编辑的潜水记录
+  dives: [],
+  templates: [],
+  settings: {},
+  chartInstances: {},
+};
+
+// ═══════════════════════════════════════════
+//  工具函数
+// ═══════════════════════════════════════════
+const $ = id => document.getElementById(id);
+
+function showToast(msg, duration = 2500) {
+  const toast = $('toast');
+  toast.textContent = msg;
+  toast.classList.remove('hidden');
+  requestAnimationFrame(() => toast.classList.add('show'));
+  clearTimeout(showToast._t);
+  showToast._t = setTimeout(() => {
+    toast.classList.remove('show');
+    setTimeout(() => toast.classList.add('hidden'), 300);
+  }, duration);
+}
+
+function showModal(msg) {
+  return new Promise(resolve => {
+    $('modal-msg').textContent = msg;
+    $('modal-overlay').classList.remove('hidden');
+    const ok = () => { $('modal-overlay').classList.add('hidden'); resolve(true); cleanup(); };
+    const cancel = () => { $('modal-overlay').classList.add('hidden'); resolve(false); cleanup(); };
+    const cleanup = () => {
+      $('modal-ok').removeEventListener('click', ok);
+      $('modal-cancel').removeEventListener('click', cancel);
+    };
+    $('modal-ok').addEventListener('click', ok);
+    $('modal-cancel').addEventListener('click', cancel);
+  });
+}
+
+function fmtDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+function generateUUID() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+    const r = Math.random() * 16 | 0;
+    const v = c === 'x' ? r : (r & 0x3 | 0x8);
+    return v.toString(16);
+  });
+}
+
+function fmtTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+}
+
+function fmtDuration(sec) {
+  if (!sec) return '0分';
+  const m = Math.floor(sec / 60);
+  return m >= 60 ? `${Math.floor(m/60)}时${m%60}分` : `${m}分`;
+}
+
+// SAC 计算（水面消耗率）
+function calcSAC(dive) {
+  const tank = dive.tank || {};
+  const { pressureBegin, pressureEnd, volume, o2Percent } = tank;
+  if (!pressureBegin || !pressureEnd || !volume || !dive.duration) return null;
+  const pressureUsed = pressureBegin - pressureEnd;
+  if (pressureUsed <= 0) return null;
+  const volumeUsed = pressureUsed * volume;          // 升
+  const avgPressure = 1 + (dive.avgDepth || dive.maxDepth / 2 || 0) / 10; // bar (绝对压)
+  const durationMin = dive.duration / 60;
+  const sac = volumeUsed / (avgPressure * durationMin);
+  return {
+    sac: parseFloat(sac.toFixed(1)),
+    volumeUsed: Math.round(volumeUsed),
+    pressureUsed,
+    // MOD 计算（Nitrox）
+    mod: o2Percent ? parseFloat(((1.4 / (o2Percent / 100) - 1) * 10).toFixed(1)) : null,
+  };
+}
+
+// ═══════════════════════════════════════════
+//  路由
+// ═══════════════════════════════════════════
+function navigate(page, params = {}) {
+  State.currentPage = page;
+  const container = $('page-container');
+
+  // 清理旧的 Chart 实例
+  Object.values(State.chartInstances).forEach(c => c.destroy());
+  State.chartInstances = {};
+
+  switch (page) {
+    case 'home':     renderHome(container); break;
+    case 'import':   renderImport(container); break;
+    case 'edit':     renderEdit(container, params.id); break;
+    case 'chart':    renderChart(container, params.id); break;
+    case 'settings': renderSettings(container); break;
+    default:         renderHome(container);
+  }
+
+  updateHeader(page, params);
+}
+
+function updateHeader(page, params) {
+  const back = $('btn-back');
+  const fab  = $('fab');
+  const settingsBtn = $('btn-settings');
+  const title = $('page-title');
+
+  const pages = {
+    home:     { title: '我的潜水日志', back: false, fab: true,  settings: true  },
+    import:   { title: '导入 FIT 文件',  back: true,  fab: false, settings: false },
+    edit:     { title: '编辑潜水记录',   back: true,  fab: false, settings: false },
+    chart:    { title: '深度剖面',       back: true,  fab: false, settings: false },
+    settings: { title: '设置',           back: true,  fab: false, settings: false },
+  };
+
+  const cfg = pages[page] || pages.home;
+  title.textContent = cfg.title;
+  back.classList.toggle('hidden', !cfg.back);
+  fab.classList.toggle('hidden', !cfg.fab);
+  settingsBtn.classList.toggle('hidden', !cfg.settings);
+}
+
+// ═══════════════════════════════════════════
+//  首页 — 潜水日志列表
+// ═══════════════════════════════════════════
+async function renderHome(container) {
+  container.innerHTML = '<div class="spinner"></div>';
+  const dives = await DB.getAllDives();
+  State.dives = dives;
+
+  if (dives.length === 0) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-icon">🤿</div>
+        <h2>还没有潜水记录</h2>
+        <p>点击 <strong>+</strong> 按钮<br>选择导出的 .fit 文件<br>或手动记录</p>
+      </div>`;
+    return;
+  }
+
+  // 按月分组
+  const groups = {};
+  dives.forEach(d => {
+    const key = d.startTime ? new Date(d.startTime).toLocaleDateString('zh-CN', { year:'numeric', month:'long' }) : '未知日期';
+    if (!groups[key]) groups[key] = [];
+    groups[key].push(d);
+  });
+
+  let html = '';
+  let globalNum = dives.length;
+
+  Object.entries(groups).forEach(([month, ds]) => {
+    html += `<div class="list-section-header">${month}</div><div class="dive-list">`;
+    ds.forEach(dive => {
+      const sac   = calcSAC(dive);
+      const hasT  = dive.tank?.pressureBegin;
+      const pct   = hasT ? Math.round(((dive.tank.pressureEnd || 0) / dive.tank.pressureBegin) * 100) : null;
+      const stars = dive.rating ? '⭐'.repeat(dive.rating) : '';
+      const incomplete = !hasT ? '<span class="card-incomplete">⚠ 未填写气瓶</span>' : '';
+
+      html += `
+      <div class="dive-card" data-id="${dive.id}">
+        <div class="card-header">
+          <div>
+            <div class="card-date">${fmtDate(dive.startTime)} ${fmtTime(dive.startTime)}</div>
+            <div class="card-site">${dive.site?.name || '未设置地点'}</div>
+          </div>
+          <div style="text-align:right">
+            <div class="card-num">#${globalNum--}</div>
+            ${stars ? `<div class="card-rating" style="margin-top:4px">${stars}</div>` : ''}
+          </div>
+        </div>
+        <div class="card-stats">
+          <div class="stat-item">
+            <span class="stat-label">最大深度</span>
+            <span class="stat-value">${dive.maxDepth ? dive.maxDepth.toFixed(1) + 'm' : '—'}</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">潜水时长</span>
+            <span class="stat-value">${fmtDuration(dive.duration)}</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">水温</span>
+            <span class="stat-value">${dive.waterTemp ? dive.waterTemp + '°C' : '—'}</span>
+          </div>
+        </div>
+        ${hasT ? `
+        <div class="card-tank">
+          <span>${dive.tank.pressureBegin}→${dive.tank.pressureEnd || '?'}bar</span>
+          <div class="tank-bar"><div class="tank-fill" style="width:${pct}%"></div></div>
+          ${sac ? `<span>${sac.sac}L/min</span>` : ''}
+        </div>` : `<div class="card-tank">${incomplete}</div>`}
+      </div>`;
+    });
+    html += '</div>';
+  });
+
+  container.innerHTML = html;
+
+  // 绑定点击
+  container.querySelectorAll('.dive-card').forEach(card => {
+    card.addEventListener('click', () => navigate('edit', { id: card.dataset.id }));
+  });
+}
+
+// ═══════════════════════════════════════════
+//  导入页
+// ═══════════════════════════════════════════
+function renderImport(container) {
+  container.innerHTML = `
+    <div class="import-page">
+      <div class="info-banner">
+        👉 导出潜水记录为 <strong>.fit</strong> 格式 -> 将文件拖拽到此处，或点击选择上传
+      </div>
+      <div class="drop-zone" id="drop-zone">
+        <div class="drop-icon">📁</div>
+        <div class="drop-title">选择 .fit 文件</div>
+        <div class="drop-sub">点击选择，或从文件管理器拖入</div>
+      </div>
+      <div id="parse-result"></div>
+
+      <div style="margin-top:16px; display:flex; gap:10px">
+        <button class="btn btn-ghost" id="btn-manual-create">✏️ 手动创建记录</button>
+      </div>
+    </div>`;
+
+  $('drop-zone').addEventListener('click', () => $('file-input').click());
+  $('file-input').addEventListener('change', handleFileSelect);
+
+  // 拖放（桌面）
+  const dz = $('drop-zone');
+  dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag-over'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('drag-over'));
+  dz.addEventListener('drop', e => {
+    e.preventDefault(); dz.classList.remove('drag-over');
+    const file = e.dataTransfer.files[0];
+    if (file) processFitFile(file);
+  });
+
+  $('btn-manual-create').addEventListener('click', async () => {
+    const dive = createBlankDive();
+    const saved = await DB.saveDive(dive);
+    navigate('edit', { id: saved.id });
+  });
+}
+
+async function handleFileSelect(e) {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (file) await processFitFile(file);
+}
+
+async function processFitFile(file) {
+  const result = $('parse-result');
+  if (!file.name.toLowerCase().endsWith('.fit')) {
+    showToast('❌ 请选择 .fit 格式文件');
+    return;
+  }
+
+  result.innerHTML = '<div class="spinner"></div>';
+
+  try {
+    const fitData = await FitParserWrapper.parse(file);
+
+    // 计算 GPS 显示 HTML
+    let gpsHtml = '';
+    const gpsPoint = fitData.startLat
+      ? { lat: fitData.startLat, lng: fitData.startLng }
+      : (fitData.profile ? fitData.profile.find(function(p) { return p.lat !== undefined; }) : null);
+    const gpsCount = fitData.gpsCount || 0;
+    if (gpsPoint) {
+      const mapLink = `https://www.openstreetmap.org/?mlat=${gpsPoint.lat}&mlon=${gpsPoint.lng}#map=16/${gpsPoint.lat}/${gpsPoint.lng}`;
+      gpsHtml += `<div class="preview-item" style="grid-column:span 2">
+        <span class="plbl">📍 GPS 坐标</span>
+        <span class="pval">
+          <a href="${mapLink}" target="_blank" style="color:var(--primary-color);text-decoration:none;">${gpsPoint.lat.toFixed(5)}, ${gpsPoint.lng.toFixed(5)}</a>
+          <span id="gps-location-name" style="margin-left:8px;font-size:0.9em;color:var(--text-muted);">正在查询位置...</span>
+        </span>
+      </div>`;
+    }
+    if (gpsCount) {
+      gpsHtml += `<div class="preview-item" style="grid-column:span 2"><span class="plbl">连续 GPS 点</span><span class="pval">${gpsCount} 个</span></div>`;
+    }
+
+    // 显示预览
+    result.innerHTML = `
+      <div class="parse-preview">
+        <h3>✅ 解析成功${fitData._hasDepth ? '' : ' (未找到深度数据)'}</h3>
+        <div class="preview-grid">
+          <div class="preview-item">
+            <span class="plbl">开始时间</span>
+            <span class="pval">${fmtDate(fitData.startTime)} ${fmtTime(fitData.startTime)}</span>
+          </div>
+          <div class="preview-item">
+            <span class="plbl">潜水时长</span>
+            <span class="pval">${fmtDuration(fitData.duration)}</span>
+          </div>
+          ${gpsHtml}
+          <div class="preview-item">
+            <span class="plbl">最大深度</span>
+            <span class="pval">${fitData.maxDepth ? fitData.maxDepth + 'm' : '—'}</span>
+          </div>
+          <div class="preview-item">
+            <span class="plbl">水温</span>
+            <span class="pval">${fitData.waterTemp ? fitData.waterTemp + '°C' : '—'}</span>
+          </div>
+          <div class="preview-item">
+            <span class="plbl">剖面数据点</span>
+            <span class="pval">${fitData.profile.length} 个</span>
+          </div>
+          <div class="preview-item">
+            <span class="plbl">平均深度</span>
+            <span class="pval">${fitData.avgDepth ? fitData.avgDepth + 'm' : '—'}</span>
+          </div>
+        </div>
+        ${!fitData._hasDepth ? '<p class="text-warning" style="margin-top:12px;font-size:13px">⚠ 未找到深度剖面数据，可能是文件版本较旧。基础信息已导入，请手动确认。</p>' : ''}
+        <button class="btn btn-primary" id="btn-save-import" style="margin-top:16px">保存并继续编辑</button>
+      </div>`;
+
+    if (gpsPoint) {
+      const locSpan = $('gps-location-name');
+      if (locSpan) {
+        fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${gpsPoint.lat}&lon=${gpsPoint.lng}&zoom=18&addressdetails=1`, {
+          headers: { 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' }
+        })
+          .then(res => res.json())
+          .then(data => {
+            let locName = '';
+            if (data && data.address) {
+              const a = data.address;
+              locName = a.amenity || a.leisure || a.tourism || a.village || a.town || a.city_district || a.city || a.county || '';
+              
+              // 自动填充国家和地点到 fitData
+              fitData.site = {
+                name: locName,
+                country: a.country || '中国',
+                waterType: 'salt'
+              };
+
+              if (locName && a.country) locName += ', ' + a.country;
+              else if (!locName && data.display_name) locName = data.display_name.split(',')[0];
+            }
+            locSpan.textContent = locName ? `(${locName})` : '(未知位置)';
+          })
+          .catch(() => {
+            locSpan.textContent = '';
+          });
+      }
+    }
+
+    $('btn-save-import').addEventListener('click', async () => {
+      const dive = createBlankDive();
+      Object.assign(dive, fitData);
+      const saved = await DB.saveDive(dive);
+      navigate('edit', { id: saved.id });
+    });
+
+  } catch (err) {
+    result.innerHTML = `
+      <div class="parse-preview">
+        <h3 class="text-danger">❌ 解析失败</h3>
+        <p class="text-muted" style="margin-top:8px;font-size:14px">${err.message}</p>
+        <p style="margin-top:12px;font-size:13px;color:var(--text-muted)">请尝试导入手表下载的 .fit 文件或点击"手动记录"。</p>
+      </div>`;
+  }
+}
+
+// ═══════════════════════════════════════════
+//  编辑页
+// ═══════════════════════════════════════════
+async function renderEdit(container, id) {
+  container.innerHTML = '<div class="spinner"></div>';
+
+  let dive = id ? await DB.getDive(id) : createBlankDive();
+  if (!dive) { navigate('home'); return; }
+  State.currentDive = dive;
+
+  const templates = await DB.getAllTemplates();
+  State.templates = templates;
+
+  container.innerHTML = buildEditHTML(dive, templates);
+  bindEditEvents(dive);
+}
+
+function buildEditHTML(dive, templates) {
+  const t  = dive.tank || {};
+  const e  = dive.equipment || {};
+  const env = dive.environment || {};
+  const sac = calcSAC(dive);
+
+  const gasMixes = [
+    { id: 'air',       label: '空气 21%',    o2: 21  },
+    { id: 'nitrox32',  label: 'Nitrox 32%',  o2: 32  },
+    { id: 'nitrox36',  label: 'Nitrox 36%',  o2: 36  },
+    { id: 'nitrox40',  label: 'Nitrox 40%',  o2: 40  },
+    { id: 'custom',    label: '自定义',       o2: null },
+  ];
+  const currentGas = t.gasMix || 'air';
+
+  const diveTypeList = ['休闲潜水','夜潜','深潜','洞穴','沉船','礁石','浮潜辅助','训练'];
+
+  const sacBlock = sac ? `
+    <div class="sac-display">
+      <div class="sac-row">
+        <span class="sac-label">耗气量</span>
+        <span class="text-muted">${sac.pressureUsed}bar × ${t.volume}L = <strong>${sac.volumeUsed}L</strong></span>
+      </div>
+      <div class="sac-row">
+        <span class="sac-label">SAC（水面消耗率）</span>
+        <span class="sac-value ${sac.sac < 15 ? 'good' : sac.sac < 20 ? 'ok' : 'high'}">${sac.sac} L/min</span>
+      </div>
+      ${sac.mod ? `<div class="mod-warn">🔶 该气体 MOD（最大操作深度）：${sac.mod}m（ppO₂ 1.4）</div>` : ''}
+      <div class="sac-info">SAC 参考：优秀 &lt;15 / 良好 15-20 / 偏高 &gt;20</div>
+    </div>` : '';
+
+  const tplOptions = templates.length
+    ? `<div class="form-row">
+        <span class="form-label">载入模板</span>
+        <div class="form-value">
+          <select class="form-input" id="tpl-select">
+            <option value="">— 选择 —</option>
+            ${templates.map(tpl => `<option value="${tpl.id}">${tpl.name}</option>`).join('')}
+          </select>
+        </div>
+      </div>` : '';
+
+  return `
+  <div class="edit-page">
+
+    ${dive.profile?.length > 0 ? `
+    <button class="btn btn-secondary btn-sm" id="btn-view-chart" style="margin:0">
+      📈 查看深度剖面图
+    </button>` : ''}
+
+    <!-- ① 基础信息 -->
+    <div class="section-card">
+      <div class="section-title"><span class="section-icon">📊</span>基础信息</div>
+
+      <div class="form-row">
+        <span class="form-label">日期</span>
+        <div class="form-value">
+          <input class="form-input" type="date" id="f-date"
+            value="${dive.startTime ? new Date(dive.startTime).toISOString().slice(0,10) : ''}" />
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">时间</span>
+        <div class="form-value">
+          <input class="form-input" type="time" id="f-time"
+            value="${dive.startTime ? new Date(dive.startTime).toISOString().slice(11,16) : ''}" />
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">时长</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-duration" min="0" max="500"
+            value="${dive.duration ? Math.round(dive.duration / 60) : ''}" placeholder="0" />
+          <span class="unit">分钟</span>
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">最大深度</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-maxdepth" step="0.1" min="0"
+            value="${dive.maxDepth || ''}" placeholder="0.0" />
+          <span class="unit">m</span>
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">平均深度</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-avgdepth" step="0.1" min="0"
+            value="${dive.avgDepth || ''}" placeholder="0.0" />
+          <span class="unit">m</span>
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">水温</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-watertemp" step="0.5"
+            value="${dive.waterTemp || ''}" placeholder="—" />
+          <span class="unit">°C</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- ② 气瓶 & 气体 -->
+    <div class="section-card">
+      <div class="section-title"><span class="section-icon">🫧</span>气瓶 & 气体</div>
+
+      ${tplOptions}
+
+      <div class="form-row">
+        <span class="form-label">气瓶容量</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-tankvol" step="0.5" min="0"
+            value="${t.volume || ''}" placeholder="12" />
+          <span class="unit">升</span>
+        </div>
+      </div>
+
+      <div class="form-row" style="align-items:flex-start;padding-top:14px">
+        <span class="form-label">气体成分</span>
+        <div class="form-value" style="text-align:right"></div>
+      </div>
+      <div class="gas-presets" id="gas-presets">
+        ${gasMixes.map(g => `
+          <button class="gas-btn ${currentGas === g.id || (currentGas === 'nitrox' && g.id.startsWith('nitrox') && (t.o2Percent == g.o2)) ? 'active' : ''}"
+            data-gas="${g.id}" data-o2="${g.o2 || ''}">${g.label}</button>`).join('')}
+      </div>
+      <div class="form-row" id="custom-o2-row" style="${currentGas === 'custom' ? '' : 'display:none'}">
+        <span class="form-label">O₂ 比例</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-o2pct" min="21" max="100" step="1"
+            value="${t.o2Percent || 21}" />
+          <span class="unit">%</span>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <span class="form-label">起始气压</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-pbegin" min="0" max="350"
+            value="${t.pressureBegin || ''}" placeholder="200" />
+          <span class="unit">bar</span>
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">结束气压</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-pend" min="0" max="350"
+            value="${t.pressureEnd || ''}" placeholder="50" />
+          <span class="unit">bar</span>
+        </div>
+      </div>
+
+      <div id="sac-block">${sacBlock}</div>
+    </div>
+
+    <!-- ③ 地点 & 环境 -->
+    <div class="section-card">
+      <div class="section-title"><span class="section-icon">📍</span>地点 & 环境</div>
+
+      <div class="form-row" style="flex-direction:column; align-items:stretch;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px">
+          <span class="form-label" style="width:auto">潜水地点</span>
+        </div>
+        <div class="form-value" style="display:flex; gap:8px; width:100%">
+          <input class="form-input" style="flex:1" type="text" id="f-site" placeholder="如：三亚蜈支洲岛"
+            value="${dive.site?.name || ''}" />
+          ${(() => {
+            const gps = dive.startLat ? {lat: dive.startLat, lng: dive.startLng} : (dive.profile && dive.profile.find(p=>p.lat!==undefined));
+            if (gps) {
+               return `<button class="btn btn-secondary btn-sm" id="btn-osm-search" data-lat="${gps.lat}" data-lng="${gps.lng}" style="margin:0;white-space:nowrap;padding:0 12px">🔍 查周边</button>`;
+            }
+            return '';
+          })()}
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">国家/地区</span>
+        <div class="form-value">
+          <input class="form-input" type="text" id="f-country" placeholder="中国"
+            value="${dive.site?.country || ''}" />
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">水域类型</span>
+        <div class="form-value">
+          <select class="form-input" id="f-watertype">
+            <option value="" ${!dive.site?.waterType ? 'selected':''}>— 选择 —</option>
+            <option value="salt" ${dive.site?.waterType==='salt'?'selected':''}>海水</option>
+            <option value="fresh" ${dive.site?.waterType==='fresh'?'selected':''}>淡水</option>
+            <option value="brackish" ${dive.site?.waterType==='brackish'?'selected':''}>半咸水</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">能见度</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-vis" min="0" max="60" step="1"
+            value="${env.visibility || ''}" placeholder="15" />
+          <span class="unit">m</span>
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">水流</span>
+        <div class="form-value">
+          <select class="form-input" id="f-current">
+            <option value="" ${!env.current ? 'selected':''}>— 选择 —</option>
+            <option value="none" ${env.current==='none'?'selected':''}>无</option>
+            <option value="light" ${env.current==='light'?'selected':''}>弱</option>
+            <option value="medium" ${env.current==='medium'?'selected':''}>中</option>
+            <option value="strong" ${env.current==='strong'?'selected':''}>强</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">水面温度</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-surftemp" step="0.5"
+            value="${env.surfaceTemp || ''}" placeholder="—" />
+          <span class="unit">°C</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- ④ 装备 -->
+    <div class="section-card">
+      <div class="section-title"><span class="section-icon">🎽</span>装备</div>
+
+      <div class="form-row">
+        <span class="form-label">潜水服</span>
+        <div class="form-value">
+          <select class="form-input" id="f-suit">
+            <option value="">— 选择 —</option>
+            <option value="wet3" ${e.suit==='wet3' || !e.suit ?'selected':''}>湿衣 3mm</option>
+            <option value="wet5" ${e.suit==='wet5'?'selected':''}>湿衣 5mm</option>
+            <option value="wet7" ${e.suit==='wet7'?'selected':''}>湿衣 7mm</option>
+            <option value="semidry" ${e.suit==='semidry'?'selected':''}>半干衣</option>
+            <option value="dry" ${e.suit==='dry'?'selected':''}>干衣</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">配重</span>
+        <div class="form-value form-input-unit">
+          <input class="form-input" type="number" id="f-weight" step="0.1" min="0"
+            value="${e.weight !== undefined ? e.weight : '3.2'}" placeholder="0" />
+          <span class="unit">kg</span>
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">BCD</span>
+        <div class="form-value">
+          <input class="form-input" type="text" id="f-bcd" placeholder="型号"
+            value="${e.bcd || ''}" />
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">呼吸调节器</span>
+        <div class="form-value">
+          <input class="form-input" type="text" id="f-reg" placeholder="型号"
+            value="${e.regulator || ''}" />
+        </div>
+      </div>
+      <div class="form-row">
+        <span class="form-label">潜伴</span>
+        <div class="form-value">
+          <input class="form-input" type="text" id="f-buddy" placeholder="姓名"
+            value="${dive.buddy || ''}" />
+        </div>
+      </div>
+    </div>
+
+    <!-- ⑤ 其他 -->
+    <div class="section-card">
+      <div class="section-title"><span class="section-icon">📝</span>其他</div>
+
+      <div class="form-row" style="align-items:flex-start;padding-top:14px">
+        <span class="form-label">潜水类型</span>
+        <div class="form-value" style="text-align:right"></div>
+      </div>
+      <div class="dive-types" id="dive-types">
+        ${diveTypeList.map(t => `
+          <button class="type-btn ${(dive.diveTypes||[]).includes(t) ? 'active' : ''}"
+            data-type="${t}">${t}</button>`).join('')}
+      </div>
+
+      <div class="form-row" style="align-items:flex-start">
+        <span class="form-label">评分</span>
+        <div class="form-value">
+          <div class="star-rating" id="star-rating">
+            ${[1,2,3,4,5].map(i => `
+              <button class="star-btn ${(dive.rating||0) >= i ? 'active' : ''}"
+                data-star="${i}">⭐</button>`).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="form-row" style="align-items:flex-start">
+        <span class="form-label">备注</span>
+        <div class="form-value" style="width:100%"></div>
+      </div>
+      <div style="padding:0 16px 16px">
+        <textarea class="form-input" id="f-notes" rows="3"
+          placeholder="记录这次潜水的感受、亮点...">${dive.notes || ''}</textarea>
+      </div>
+    </div>
+
+    <!-- 操作按钮 -->
+    <div class="action-bar">
+      <button class="btn btn-primary" id="btn-save">💾 保存</button>
+      <button class="btn btn-secondary" id="btn-export-sheet">📤 导出</button>
+    </div>
+    <div class="action-bar">
+      <button class="btn btn-ghost btn-sm" id="btn-save-tpl">📦 保存为装备模板</button>
+      <button class="btn btn-danger btn-sm" id="btn-delete">🗑 删除</button>
+    </div>
+
+  </div>`;
+}
+
+function bindEditEvents(dive) {
+  // 查看剖面图
+  const chartBtn = $('btn-view-chart');
+  if (chartBtn) chartBtn.addEventListener('click', () => navigate('chart', { id: dive.id }));
+
+  // 查周边潜点 (OSM Overpass API)
+  const osmBtn = $('btn-osm-search');
+  if (osmBtn) {
+    osmBtn.addEventListener('click', async () => {
+      const lat = osmBtn.dataset.lat;
+      const lng = osmBtn.dataset.lng;
+      osmBtn.disabled = true;
+      osmBtn.textContent = '查询中...';
+      try {
+        const q = `[out:json];(node(around:5000,${lat},${lng})["sport"="scuba_diving"];way(around:5000,${lat},${lng})["sport"="scuba_diving"];node(around:5000,${lat},${lng})["scuba_diving:divespot"="yes"];);out tags;`;
+        const res = await fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(q));
+        const data = await res.json();
+        
+        const sites = [];
+        data.elements.forEach(el => {
+          if (el.tags && el.tags.name) sites.push(el.tags.name);
+        });
+        
+        if (sites.length === 0) {
+           showToast('附近 5km 内未找到已知潜点名称');
+        } else {
+           let listContainer = $('osm-results');
+           if (!listContainer) {
+             listContainer = document.createElement('div');
+             listContainer.id = 'osm-results';
+             listContainer.style.cssText = 'margin-top:8px; display:flex; flex-wrap:wrap; gap:8px; width:100%';
+             osmBtn.parentElement.parentElement.appendChild(listContainer);
+           }
+           listContainer.innerHTML = sites.map(s => `<span class="osm-tag" style="background:var(--primary-color);color:#fff;padding:6px 10px;border-radius:6px;font-size:13px;cursor:pointer;">${s}</span>`).join('');
+           listContainer.querySelectorAll('.osm-tag').forEach(tag => {
+             tag.addEventListener('click', () => {
+                $('f-site').value = tag.textContent;
+                listContainer.remove();
+             });
+           });
+        }
+      } catch (err) {
+        showToast('查询失败，请检查网络');
+      }
+      osmBtn.disabled = false;
+      osmBtn.textContent = '🔍 查周边';
+    });
+  }
+
+  // 气体选择
+  $('gas-presets').addEventListener('click', e => {
+    const btn = e.target.closest('.gas-btn');
+    if (!btn) return;
+    $('gas-presets').querySelectorAll('.gas-btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    const isCustom = btn.dataset.gas === 'custom';
+    $('custom-o2-row').style.display = isCustom ? '' : 'none';
+    if (!isCustom && btn.dataset.o2) $('f-o2pct').value = btn.dataset.o2;
+    updateSAC();
+  });
+
+  // 实时 SAC 计算
+  ['f-pbegin','f-pend','f-tankvol','f-duration','f-avgdepth','f-maxdepth','f-o2pct'].forEach(id => {
+    const el = $(id);
+    if (el) el.addEventListener('input', updateSAC);
+  });
+
+  function updateSAC() {
+    const tmp = collectFormData(dive);
+    const sac = calcSAC(tmp);
+    const block = $('sac-block');
+    if (!block) return;
+    if (sac) {
+      block.innerHTML = `
+        <div class="sac-display">
+          <div class="sac-row">
+            <span class="sac-label">耗气量</span>
+            <span class="text-muted">${sac.pressureUsed}bar × ${tmp.tank.volume}L = <strong>${sac.volumeUsed}L</strong></span>
+          </div>
+          <div class="sac-row">
+            <span class="sac-label">SAC（水面消耗率）</span>
+            <span class="sac-value ${sac.sac < 15 ? 'good' : sac.sac < 20 ? 'ok' : 'high'}">${sac.sac} L/min</span>
+          </div>
+          ${sac.mod ? `<div class="mod-warn">🔶 MOD（ppO₂ 1.4）：${sac.mod}m</div>` : ''}
+          <div class="sac-info">SAC 参考：优秀 &lt;15 / 良好 15-20 / 偏高 &gt;20</div>
+        </div>`;
+    } else {
+      block.innerHTML = '';
+    }
+  }
+
+  // 星评
+  const starContainer = $('star-rating');
+  starContainer.addEventListener('click', e => {
+    const btn = e.target.closest('.star-btn');
+    if (!btn) return;
+    const v = parseInt(btn.dataset.star);
+    starContainer.querySelectorAll('.star-btn').forEach((b, i) => {
+      b.classList.toggle('active', i < v);
+    });
+  });
+
+  // 潜水类型
+  $('dive-types').addEventListener('click', e => {
+    const btn = e.target.closest('.type-btn');
+    if (btn) btn.classList.toggle('active');
+  });
+
+  // 装备模板
+  const tplSel = $('tpl-select');
+  if (tplSel) {
+    tplSel.addEventListener('change', async () => {
+      const tpl = State.templates.find(t => t.id === tplSel.value);
+      if (!tpl) return;
+      if (tpl.tank) {
+        if (tpl.tank.volume) $('f-tankvol').value = tpl.tank.volume;
+        if (tpl.tank.pressureBegin) $('f-pbegin').value = tpl.tank.pressureBegin;
+        const gasBtn = $('gas-presets').querySelector(`[data-gas="${tpl.tank.gasMix || 'air'}"]`);
+        if (gasBtn) {
+          $('gas-presets').querySelectorAll('.gas-btn').forEach(b => b.classList.remove('active'));
+          gasBtn.classList.add('active');
+          if (tpl.tank.o2Percent) $('f-o2pct').value = tpl.tank.o2Percent;
+        }
+      }
+      if (tpl.equipment) {
+        if (tpl.equipment.suit) $('f-suit').value = tpl.equipment.suit;
+        if (tpl.equipment.weight) $('f-weight').value = tpl.equipment.weight;
+        if (tpl.equipment.bcd) $('f-bcd').value = tpl.equipment.bcd;
+        if (tpl.equipment.regulator) $('f-reg').value = tpl.equipment.regulator;
+      }
+      showToast(`✅ 已载入模板：${tpl.name}`);
+      updateSAC();
+    });
+  }
+
+  // 保存
+  $('btn-save').addEventListener('click', async () => {
+    const updated = collectFormData(dive);
+    await DB.saveDive(updated);
+    State.currentDive = updated;
+    showToast('✅ 已保存');
+  });
+
+  // 导出
+  $('btn-export-sheet').addEventListener('click', () => showExportSheet(dive.id));
+
+  // 保存为模板
+  $('btn-save-tpl').addEventListener('click', async () => {
+    const data = collectFormData(dive);
+    const name = prompt('模板名称（如：我的12L钢瓶）', `装备模板 ${State.templates.length + 1}`);
+    if (!name) return;
+    await DB.saveTemplate({
+      id: crypto.randomUUID(),
+      name,
+      tank: data.tank,
+      equipment: data.equipment,
+    });
+    showToast('✅ 模板已保存');
+  });
+
+  // 删除
+  $('btn-delete').addEventListener('click', async () => {
+    const ok = await showModal('确认删除这条潜水记录？此操作不可撤销。');
+    if (!ok) return;
+    await DB.deleteDive(dive.id);
+    showToast('已删除');
+    navigate('home');
+  });
+}
+
+function collectFormData(dive) {
+  const getVal = id => $(id)?.value || '';
+  const getNum = (id, fallback = null) => {
+    const v = parseFloat($(id)?.value);
+    return isNaN(v) ? fallback : v;
+  };
+
+  // 日期时间
+  const dateStr = getVal('f-date');
+  const timeStr = getVal('f-time') || '00:00';
+  let startTime = dive.startTime;
+  if (dateStr) {
+    const d = new Date(`${dateStr}T${timeStr}:00`);
+    if (!isNaN(d)) startTime = d.toISOString();
+  }
+
+  // 气体
+  const activeGasBtn = document.querySelector('#gas-presets .gas-btn.active');
+  const gasId  = activeGasBtn?.dataset.gas || 'air';
+  const o2Pct  = getNum('f-o2pct', 21);
+  const gasMix = gasId === 'air' ? 'air' : gasId.startsWith('nitrox') ? 'nitrox' : 'custom';
+
+  // 潜水类型
+  const diveTypes = [...document.querySelectorAll('#dive-types .type-btn.active')].map(b => b.dataset.type);
+
+  // 星评
+  const ratingActive = [...document.querySelectorAll('#star-rating .star-btn.active')];
+  const rating = ratingActive.length;
+
+  return {
+    ...dive,
+    startTime,
+    duration: (getNum('f-duration', 0)) * 60,
+    maxDepth: getNum('f-maxdepth', 0),
+    avgDepth: getNum('f-avgdepth', 0),
+    waterTemp: getNum('f-watertemp'),
+    tank: {
+      volume: getNum('f-tankvol'),
+      gasMix,
+      o2Percent: gasId === 'air' ? 21 : o2Pct,
+      pressureBegin: getNum('f-pbegin'),
+      pressureEnd: getNum('f-pend'),
+    },
+    site: {
+      name: getVal('f-site'),
+      country: getVal('f-country'),
+      waterType: getVal('f-watertype'),
+    },
+    environment: {
+      visibility: getNum('f-vis'),
+      current: getVal('f-current'),
+      surfaceTemp: getNum('f-surftemp'),
+    },
+    equipment: {
+      suit: getVal('f-suit'),
+      weight: getNum('f-weight'),
+      bcd: getVal('f-bcd'),
+      regulator: getVal('f-reg'),
+    },
+    buddy: getVal('f-buddy'),
+    diveTypes,
+    rating,
+    notes: getVal('f-notes'),
+    updatedAt: Date.now(),
+  };
+}
+
+// ═══════════════════════════════════════════
+//  深度剖面图页
+// ═══════════════════════════════════════════
+async function renderChart(container, id) {
+  const dive = await DB.getDive(id);
+  if (!dive || !dive.profile?.length) {
+    container.innerHTML = '<p class="text-muted p-16">此记录没有剖面数据</p>';
+    return;
+  }
+
+  const times  = dive.profile.map(p => Math.round(p.time / 60 * 10) / 10);
+  const depths  = dive.profile.map(p => p.depth);
+  const temps   = dive.profile.map(p => p.temp);
+  const hasTemp = temps.some(t => t !== null);
+
+  container.innerHTML = `
+    <div class="chart-page">
+      <div class="profile-stats">
+        <div class="stat-card">
+          <div class="val">${dive.maxDepth}m</div>
+          <div class="lbl">最大深度</div>
+        </div>
+        <div class="stat-card">
+          <div class="val">${fmtDuration(dive.duration)}</div>
+          <div class="lbl">潜水时长</div>
+        </div>
+        <div class="stat-card">
+          <div class="val">${dive.avgDepth || '—'}m</div>
+          <div class="lbl">平均深度</div>
+        </div>
+        <div class="stat-card">
+          <div class="val">${dive.waterTemp ? dive.waterTemp + '°C' : '—'}</div>
+          <div class="lbl">水温</div>
+        </div>
+      </div>
+
+      <div class="chart-container">
+        <div class="chart-title">深度剖面（米）</div>
+        <div class="chart-canvas-wrap">
+          <canvas id="depth-chart"></canvas>
+        </div>
+      </div>
+
+      ${hasTemp ? `
+      <div class="chart-container">
+        <div class="chart-title">水温（°C）</div>
+        <div class="chart-canvas-wrap">
+          <canvas id="temp-chart"></canvas>
+        </div>
+      </div>` : ''}
+    </div>`;
+
+  // 深度图
+  const depthCtx = $('depth-chart').getContext('2d');
+  State.chartInstances.depth = new Chart(depthCtx, {
+    type: 'line',
+    data: {
+      labels: times,
+      datasets: [{
+        label: '深度(m)',
+        data: depths,
+        borderColor: '#00c8e8',
+        backgroundColor: 'rgba(0,200,232,0.15)',
+        fill: true,
+        tension: 0.3,
+        pointRadius: 0,
+        borderWidth: 2,
+      }],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      scales: {
+        x: {
+          title: { display: true, text: '时间 (分钟)', color: '#6a92ae' },
+          ticks: { color: '#6a92ae', maxTicksLimit: 8 },
+          grid: { color: 'rgba(255,255,255,0.05)' },
+        },
+        y: {
+          reverse: true,
+          title: { display: true, text: '深度 (m)', color: '#6a92ae' },
+          ticks: { color: '#6a92ae', callback: v => v + 'm' },
+          grid: { color: 'rgba(255,255,255,0.05)' },
+        },
+      },
+      plugins: { legend: { display: false } },
+    },
+  });
+
+  // 温度图
+  if (hasTemp) {
+    const tempCtx = $('temp-chart').getContext('2d');
+    State.chartInstances.temp = new Chart(tempCtx, {
+      type: 'line',
+      data: {
+        labels: times,
+        datasets: [{
+          label: '水温(°C)',
+          data: temps,
+          borderColor: '#ff6b6b',
+          backgroundColor: 'rgba(255,107,107,0.1)',
+          fill: true,
+          tension: 0.4,
+          pointRadius: 0,
+          borderWidth: 2,
+        }],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        scales: {
+          x: { ticks: { color: '#6a92ae', maxTicksLimit: 8 }, grid: { color: 'rgba(255,255,255,0.05)' } },
+          y: { ticks: { color: '#6a92ae', callback: v => v + '°' }, grid: { color: 'rgba(255,255,255,0.05)' } },
+        },
+        plugins: { legend: { display: false } },
+      },
+    });
+  }
+}
+
+// ═══════════════════════════════════════════
+//  设置页
+// ═══════════════════════════════════════════
+async function renderSettings(container) {
+  const s = await DB.getSettings();
+  State.settings = s;
+  const templates = await DB.getAllTemplates();
+  State.templates = templates;
+  const count = (await DB.getAllDives()).length;
+
+  container.innerHTML = `
+    <div class="settings-page">
+
+      <div class="section-card">
+        <div class="section-title"><span class="section-icon">👤</span>潜水员信息</div>
+        <div class="form-row">
+          <span class="form-label">姓名</span>
+          <div class="form-value">
+            <input class="form-input" id="s-name" type="text" placeholder="你的名字"
+              value="${s.diverName || ''}" />
+          </div>
+        </div>
+        <div class="form-row">
+          <span class="form-label">证书等级</span>
+          <div class="form-value">
+            <select class="form-input" id="s-cert">
+              <option value="" ${!s.certLevel?'selected':''}>— 选择 —</option>
+              <option value="OW" ${s.certLevel==='OW'?'selected':''}>开放水域 OW</option>
+              <option value="AOW" ${s.certLevel==='AOW'?'selected':''}>进阶开放水域 AOW</option>
+              <option value="Rescue" ${s.certLevel==='Rescue'?'selected':''}>救援潜水员</option>
+              <option value="DM" ${s.certLevel==='DM'?'selected':''}>潜水长 DM</option>
+              <option value="AI" ${s.certLevel==='AI'?'selected':''}>助理教练 AI</option>
+              <option value="Instructor" ${s.certLevel==='Instructor'?'selected':''}>教练</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <span class="form-label">证书机构</span>
+          <div class="form-value">
+            <select class="form-input" id="s-agency">
+              <option value="" ${!s.certAgency?'selected':''}>— 选择 —</option>
+              <option value="PADI" ${s.certAgency==='PADI'?'selected':''}>PADI</option>
+              <option value="SSI" ${s.certAgency==='SSI'?'selected':''}>SSI</option>
+              <option value="CMAS" ${s.certAgency==='CMAS'?'selected':''}>CMAS</option>
+              <option value="NAUI" ${s.certAgency==='NAUI'?'selected':''}>NAUI</option>
+              <option value="BSAC" ${s.certAgency==='BSAC'?'selected':''}>BSAC</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <span class="form-label">证书编号</span>
+          <div class="form-value">
+            <input class="form-input" id="s-certno" type="text" placeholder="证书号"
+              value="${s.certNumber || ''}" />
+          </div>
+        </div>
+        <div style="padding:16px">
+          <button class="btn btn-primary" id="btn-save-settings">保存个人信息</button>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-title"><span class="section-icon">📦</span>装备模板（${templates.length}个）</div>
+        <div class="template-list" id="tpl-list">
+          ${templates.length === 0 ? '<p class="text-muted p-16" style="font-size:14px">在编辑记录时点击"保存为装备模板"</p>' :
+            templates.map(t => `
+              <div class="template-card" data-id="${t.id}">
+                <div>
+                  <div class="template-name">${t.name}</div>
+                  <div class="template-detail">${t.tank?.volume || '?'}L · ${t.tank?.gasMix === 'air' ? '空气' : 'Nitrox ' + (t.tank?.o2Percent || '?') + '%'} · ${t.tank?.pressureBegin || '?'}bar</div>
+                </div>
+                <button class="template-del" data-del="${t.id}">✕</button>
+              </div>`).join('')}
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-title"><span class="section-icon">📊</span>数据统计</div>
+        <div class="form-row"><span class="form-label">总潜水次数</span><span class="form-value">${count} 次</span></div>
+        <div style="padding:16px;display:flex;flex-direction:column;gap:10px">
+          <button class="btn btn-secondary" id="btn-export-all">📤 导出全部记录 (UDDF 格式)</button>
+          <div style="display:flex;gap:10px">
+            <button class="btn btn-primary" id="btn-backup-json" style="flex:1">💾 备份数据 (JSON)</button>
+            <button class="btn btn-ghost" id="btn-restore-json" style="flex:1">📂 恢复数据</button>
+            <input type="file" id="restore-input" accept=".json" style="display:none" />
+          </div>
+        </div>
+      </div>
+
+      <div class="section-card">
+        <div class="section-title"><span class="section-icon">ℹ️</span>关于</div>
+        <div class="form-row"><span class="form-label">版本</span><span class="form-value text-muted">1.2.1</span></div>
+        <div class="form-row"><span class="form-label">数据存储</span><span class="form-value text-muted">本地 IndexedDB</span></div>
+        <div class="form-row"><span class="form-label">支持格式</span><span class="form-value text-muted">导入 FIT · 导出 UDDF</span></div>
+      </div>
+
+    </div>`;
+
+  $('btn-save-settings').addEventListener('click', async () => {
+    await Promise.all([
+      DB.setSetting('diverName', $('s-name').value),
+      DB.setSetting('certLevel', $('s-cert').value),
+      DB.setSetting('certAgency', $('s-agency').value),
+      DB.setSetting('certNumber', $('s-certno').value),
+    ]);
+    showToast('✅ 个人信息已保存');
+  });
+
+  $('btn-export-all').addEventListener('click', async () => {
+    const dives = await DB.getAllDives();
+    const s = await DB.getSettings();
+    const xml = UDDFExporter.exportAll(dives, buildDiverInfo(s));
+    const dt  = new Date().toISOString().slice(0, 10);
+    UDDFExporter.downloadFile(xml, `dive_log_all_${dt}.uddf`);
+    showToast('📤 正在导出...');
+  });
+
+  // 备份 JSON
+  $('btn-backup-json').addEventListener('click', async () => {
+    const dives = await DB.getAllDives();
+    const jsonStr = JSON.stringify(dives, null, 2);
+    const dt = new Date().toISOString().slice(0, 10);
+    const blob = new Blob([jsonStr], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `divelog_backup_${dt}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showToast('💾 备份已下载');
+  });
+
+  // 恢复 JSON
+  $('btn-restore-json').addEventListener('click', () => {
+    $('restore-input').click();
+  });
+  $('restore-input').addEventListener('change', async e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    const ok = await showModal('恢复数据将导入备份文件中的记录，是否继续？');
+    if (!ok) return;
+
+    try {
+      const text = await file.text();
+      const dives = JSON.parse(text);
+      if (!Array.isArray(dives)) throw new Error('格式不正确');
+      let count = 0;
+      for (const d of dives) {
+        if (d.id && d.startTime) {
+          await DB.saveDive(d);
+          count++;
+        }
+      }
+      showToast(`✅ 成功恢复 ${count} 条记录`);
+      renderSettings($('page-container'));
+    } catch (err) {
+      showToast('❌ 恢复失败：' + err.message);
+    }
+  });
+
+  // 删除模板
+  $('tpl-list').addEventListener('click', async e => {
+    const delBtn = e.target.closest('[data-del]');
+    if (!delBtn) return;
+    const ok = await showModal('删除此装备模板？');
+    if (!ok) return;
+    await DB.deleteTemplate(delBtn.dataset.del);
+    showToast('已删除');
+    renderSettings($('page-container'));
+  });
+}
+
+// ═══════════════════════════════════════════
+//  导出 Sheet
+// ═══════════════════════════════════════════
+async function showExportSheet(diveId) {
+  // 先保存当前表单
+  if (State.currentDive) {
+    const updated = collectFormData(State.currentDive);
+    await DB.saveDive(updated);
+    State.currentDive = updated;
+  }
+
+  const backdrop = document.createElement('div');
+  backdrop.className = 'sheet-backdrop open';
+  const sheet = document.createElement('div');
+  sheet.className = 'export-sheet open';
+  sheet.innerHTML = `
+    <div class="sheet-handle"></div>
+    <div class="sheet-title">选择导出方式</div>
+    <button class="sheet-item" id="exp-single-fit">
+      <span class="sheet-icon">⌚</span>
+      <div><div class="sheet-label">导出本次记录 (FIT)</div><div class="sheet-sub">导入手机端 DivingLog 原生格式</div></div>
+    </button>
+    <button class="sheet-item" id="exp-single">
+      <span class="sheet-icon">📄</span>
+      <div><div class="sheet-label">导出本次记录 (UDDF)</div><div class="sheet-sub">导入电脑端 DivingLog</div></div>
+    </button>
+    <button class="sheet-item" id="exp-all">
+      <span class="sheet-icon">📚</span>
+      <div><div class="sheet-label">导出全部记录 (UDDF)</div><div class="sheet-sub">批量导入电脑端</div></div>
+    </button>`;
+
+  document.body.append(backdrop, sheet);
+
+  const close = () => {
+    sheet.classList.remove('open');
+    backdrop.classList.remove('open');
+    setTimeout(() => { sheet.remove(); backdrop.remove(); }, 350);
+  };
+
+  backdrop.addEventListener('click', close);
+
+  $('exp-single-fit').addEventListener('click', async () => {
+    close();
+    const dive = await DB.getDive(diveId);
+    const dt  = fmtDate(dive.startTime).replace(/-/g, '');
+    const site = (dive.site?.name || 'dive').slice(0, 20).replace(/\s+/g, '_');
+    FITExporter.export(dive, `dive_${dt}_${site}.fit`);
+    showToast('📤 正在导出 FIT...');
+  });
+
+  $('exp-single').addEventListener('click', async () => {
+    close();
+    const dive = await DB.getDive(diveId);
+    const settings = await DB.getSettings();
+    const xml = UDDFExporter.exportSingle(dive, buildDiverInfo(settings));
+    const dt  = fmtDate(dive.startTime).replace(/-/g, '');
+    const site = (dive.site?.name || 'dive').slice(0, 20).replace(/\s+/g, '_');
+    UDDFExporter.downloadFile(xml, `dive_${dt}_${site}.uddf`);
+    showToast('📤 正在导出...');
+  });
+
+  $('exp-all').addEventListener('click', async () => {
+    close();
+    const dives = await DB.getAllDives();
+    const settings = await DB.getSettings();
+    const xml = UDDFExporter.exportAll(dives, buildDiverInfo(settings));
+    const dt = new Date().toISOString().slice(0, 10);
+    UDDFExporter.downloadFile(xml, `dive_log_all_${dt}.uddf`);
+    showToast('📤 正在导出...');
+  });
+}
+
+function buildDiverInfo(s) {
+  return {
+    firstname: (s.diverName || '').split(' ')[0] || '',
+    lastname:  (s.diverName || '').split(' ').slice(1).join(' ') || '',
+    certLevel: s.certLevel || '',
+    certAgency: s.certAgency || '',
+    certNumber: s.certNumber || '',
+  };
+}
+
+// ═══════════════════════════════════════════
+//  初始化
+// ═══════════════════════════════════════════
+function createBlankDive() {
+  return {
+    id: generateUUID(),
+    startTime: new Date().toISOString(),
+    duration: 0,
+    maxDepth: 0,
+    avgDepth: 0,
+    waterTemp: null,
+    profile: [],
+    tank: { volume: 12, gasMix: 'air', o2Percent: 21, pressureBegin: null, pressureEnd: null },
+    site: { name: '', country: '中国', waterType: 'salt' },
+    environment: { visibility: null, current: '', surfaceTemp: null },
+    equipment: { suit: '', weight: null, bcd: '', regulator: '' },
+    buddy: '',
+    diveTypes: ['休闲潜水'],
+    rating: 0,
+    notes: '',
+  };
+}
+
+function init() {
+  // 注册 Service Worker
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+
+  // 全局事件
+  $('btn-back').addEventListener('click', () => navigate('home'));
+  $('btn-settings').addEventListener('click', () => navigate('settings'));
+  $('fab').addEventListener('click', () => navigate('import'));
+  $('file-input').addEventListener('change', handleFileSelect);
+
+  // 渲染首页
+  navigate('home');
+
+  // 检查是否有分享进来的文件
+  setTimeout(async () => {
+    try {
+      if (DB.getSharedFile) {
+        const sharedFile = await DB.getSharedFile();
+        if (sharedFile) {
+          await DB.clearSharedFile();
+          navigate('import');
+          await processFitFile(sharedFile);
+        }
+      }
+    } catch (e) {
+      console.error('Check shared file error:', e);
+    }
+  }, 500);
+}
+
+document.addEventListener('DOMContentLoaded', init);

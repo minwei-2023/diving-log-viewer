@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>FIT 文件诊断工具</title>
+<style>
+  body { font-family: monospace; background: #0a0e1a; color: #e4f1fb; padding: 20px; }
+  h1 { color: #00c8e8; }
+  input { margin: 10px 0; }
+  pre { background: #0f2040; padding: 16px; border-radius: 8px; overflow: auto; font-size: 13px; white-space: pre-wrap; }
+  .ok { color: #00e5a0; } .warn { color: #ffd166; } .err { color: #ff4466; }
+  button { background: #00c8e8; color: #050d1a; border: none; padding: 8px 16px; border-radius: 6px; cursor: pointer; font-size: 14px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h1>🔍 FIT 文件诊断工具</h1>
+<p>上传 Zepp 导出的 .fit 文件，分析所有字段：</p>
+<input type="file" id="f" accept=".fit">
+<pre id="out">等待文件...</pre>
+
+<script>
+const FIT_EPOCH = 631065600;
+
+const BASE_TYPE_SIZE = {
+  0x00:1,0x01:1,0x02:1,0x83:2,0x84:2,0x85:4,0x86:4,
+  0x88:4,0x89:8,0x0A:1,0x8B:2,0x8C:4,0x07:1,0x0D:1,0x8E:8,0x8F:8,0x90:8
+};
+
+// 已知字段名称（按消息类型）
+const KNOWN_FIELDS = {
+  20: { // record
+    253:'timestamp', 0:'position_lat', 1:'position_long', 2:'altitude',
+    3:'heart_rate', 4:'cadence', 5:'distance', 6:'speed', 13:'temperature',
+    17:'speed_1s', 29:'enhanced_altitude', 78:'enhanced_speed',
+    108:'depth(dive)', 109:'next_stop_depth', 110:'next_stop_time',
+    111:'time_to_surface', 112:'ndl_time', 113:'cns_load', 114:'n2_load',
+  },
+  18: { // session
+    253:'timestamp', 2:'start_time', 7:'total_elapsed_time', 8:'total_timer_time',
+    9:'total_distance', 11:'total_calories', 14:'avg_speed', 15:'max_speed',
+    16:'avg_heart_rate', 17:'max_heart_rate', 49:'sport', 52:'sub_sport',
+    53:'avg_temperature', 54:'max_temperature', 57:'avg_altitude', 58:'max_altitude',
+    63:'avg_depth(dive)', 64:'max_depth(dive)', 65:'surface_interval',
+  },
+  258: { 0:'developer_data_index', 1:'field_definition_number', 3:'field_name', 8:'units' },
+};
+const MSG_NAMES = {
+  0:'file_id', 2:'device_settings', 3:'user_profile', 12:'sport',
+  18:'session', 19:'lap', 20:'record', 21:'event', 22:'device_info',
+  258:'field_description', 259:'dive_gas', 262:'dive_summary',
+};
+
+document.getElementById('f').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const out = document.getElementById('out');
+  out.textContent = '解析中...';
+
+  try {
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const view = new DataView(buf);
+
+    const hdrSize = bytes[0];
+    const magic = String.fromCharCode(bytes[8],bytes[9],bytes[10],bytes[11]);
+    const dataSize = view.getUint32(4, true);
+
+    let log = `文件: ${file.name}  大小: ${file.size} bytes\n`;
+    log += `头部大小: ${hdrSize}  数据区: ${dataSize} bytes  魔数: "${magic}"\n`;
+    if (magic !== '.FIT') { out.textContent = log + '\n❌ 不是 FIT 文件！'; return; }
+    log += `\n${'='.repeat(60)}\n`;
+
+    const localDefs = {};
+    const msgCounts = {};
+    const fieldSamples = {}; // globalMsgNum -> { fieldNum -> [sample values] }
+    const devFieldNames = {}; // devDataIndex_fieldNum -> name
+
+    let offset = hdrSize;
+    const dataEnd = Math.min(hdrSize + dataSize, bytes.length - 2);
+    let recNum = 0;
+    let lastRawTs = null;
+
+    function readVal(offset, baseType, size, le) {
+      const t = baseType & 0x9F;
+      try {
+        switch(t) {
+          case 0x00: case 0x02: case 0x0A: case 0x0D: return bytes[offset];
+          case 0x01: return view.getInt8(offset);
+          case 0x83: return view.getInt16(offset, le);
+          case 0x84: case 0x8B: return view.getUint16(offset, le);
+          case 0x85: return view.getInt32(offset, le);
+          case 0x86: case 0x8C: return view.getUint32(offset, le);
+          case 0x88: return view.getFloat32(offset, le);
+          case 0x89: return view.getFloat64(offset, le);
+          case 0x07: {
+            let s=''; for(let i=0;i<size;i++){const c=bytes[offset+i];if(c===0)break;s+=String.fromCharCode(c);}
+            return s;
+          }
+          default:
+            if(size===1)return bytes[offset];
+            if(size===2)return view.getUint16(offset,le);
+            if(size===4)return view.getUint32(offset,le);
+            return null;
+        }
+      } catch{ return null; }
+    }
+
+    function isInvalid(baseType, val) {
+      const t = baseType & 0x9F;
+      const inv = {0x00:0xFF,0x02:0xFF,0x01:0x7F,0x83:0x7FFF,0x84:0xFFFF,
+                   0x85:0x7FFFFFFF,0x86:0xFFFFFFFF,0x8C:0x00000000};
+      return inv[t] !== undefined && val === inv[t];
+    }
+
+    while (offset < dataEnd) {
+      if (offset >= bytes.length) break;
+      const rh = bytes[offset++];
+
+      if (rh & 0x80) {
+        const localNum = (rh >> 5) & 0x03;
+        const timeOff = rh & 0x1F;
+        if (lastRawTs !== null) lastRawTs = (lastRawTs & 0xFFFFFFE0) | timeOff;
+        if (localDefs[localNum]) {
+          const def = localDefs[localNum];
+          const sz = def.fields.reduce((s,f)=>s+f.size,0) + def.devFields.reduce((s,f)=>s+f.size,0);
+          offset += sz;
+        }
+        continue;
+      }
+
+      const isDef = (rh & 0x40) !== 0;
+      const hasDevData = (rh & 0x20) !== 0;
+      const localNum = rh & 0x0F;
+
+      if (isDef) {
+        offset++; // reserved
+        const arch = bytes[offset++];
+        const le = arch === 0;
+        const gn = le ? view.getUint16(offset,true) : view.getUint16(offset,false);
+        offset += 2;
+        const nf = bytes[offset++];
+        const fields = [];
+        for (let i=0;i<nf;i++) {
+          const fn=bytes[offset++], sz=bytes[offset++], bt=bytes[offset++];
+          fields.push({fieldNum:fn, size:sz, baseType:bt});
+        }
+        const devFields = [];
+        if (hasDevData) {
+          const nd = bytes[offset++];
+          for (let i=0;i<nd;i++) {
+            const fn=bytes[offset++], sz=bytes[offset++], di=bytes[offset++];
+            devFields.push({fieldNum:fn, size:sz, devDataIdx:di});
+          }
+        }
+        localDefs[localNum] = {globalNum:gn, le, fields, devFields};
+
+        const gname = MSG_NAMES[gn] || `msg_${gn}`;
+        log += `\n📋 定义消息 [local:${localNum}] globalMsg=${gn}(${gname}) arch=${le?'LE':'BE'}\n`;
+        fields.forEach(f => {
+          const fname = (KNOWN_FIELDS[gn]||{})[f.fieldNum] || `field_${f.fieldNum}`;
+          log += `   field ${String(f.fieldNum).padStart(3)} size=${f.size} baseType=0x${f.baseType.toString(16).padStart(2,'0')} → ${fname}\n`;
+        });
+        devFields.forEach(f => {
+          log += `   DEV field ${f.fieldNum} size=${f.size} devIdx=${f.devDataIdx}\n`;
+        });
+
+      } else {
+        const def = localDefs[localNum];
+        if (!def) break;
+
+        const gn = def.globalNum;
+        msgCounts[gn] = (msgCounts[gn]||0) + 1;
+        if (!fieldSamples[gn]) fieldSamples[gn] = {};
+
+        const vals = {};
+        const devVals = {};
+
+        for (const f of def.fields) {
+          if (offset+f.size > bytes.length) { offset+=f.size; continue; }
+          const v = readVal(offset, f.baseType, f.size, def.le);
+          vals[f.fieldNum] = {v, baseType:f.baseType, size:f.size};
+          offset += f.size;
+        }
+        for (const f of def.devFields) {
+          if (offset+f.size > bytes.length) { offset+=f.size; continue; }
+          let v;
+          if(f.size===4) v=view.getFloat32(offset,def.le);
+          else if(f.size===2) v=view.getUint16(offset,def.le);
+          else v=bytes[offset];
+          devVals[`${f.devDataIdx}_${f.fieldNum}`] = {v, size:f.size, devDataIdx:f.devDataIdx, fieldNum:f.fieldNum};
+          offset += f.size;
+        }
+
+        // track timestamp
+        if (vals[253] && !isInvalid(0x86, vals[253].v)) lastRawTs = vals[253].v;
+
+        // Collect samples (first 3 non-invalid values per field)
+        for (const [fn, d] of Object.entries(vals)) {
+          if (!fieldSamples[gn][fn]) fieldSamples[gn][fn] = [];
+          if (fieldSamples[gn][fn].length < 3 && !isInvalid(d.baseType, d.v)) {
+            fieldSamples[gn][fn].push(d.v);
+          }
+        }
+        for (const [key, d] of Object.entries(devVals)) {
+          const dk = `DEV_${key}`;
+          if (!fieldSamples[gn][dk]) fieldSamples[gn][dk] = [];
+          if (fieldSamples[gn][dk].length < 3 && d.v !== null && !isNaN(d.v)) {
+            fieldSamples[gn][dk].push({v:d.v, size:d.size, devIdx:d.devDataIdx, fNum:d.fieldNum});
+          }
+        }
+
+        // Parse field_description (msg 258) to get dev field names
+        if (gn === 258) {
+          const di = vals[0]?.v;
+          const fn = vals[1]?.v;
+          let name = '';
+          if (vals[3]) name = typeof vals[3].v === 'string' ? vals[3].v : `field_${fn}`;
+          if (di !== undefined && fn !== undefined) devFieldNames[`${di}_${fn}`] = name;
+        }
+      }
+    }
+
+    // Summary
+    log += `\n${'='.repeat(60)}\n`;
+    log += `\n📊 消息统计：\n`;
+    for (const [gn, cnt] of Object.entries(msgCounts)) {
+      log += `  globalMsg=${gn}(${MSG_NAMES[gn]||'unknown'})  共 ${cnt} 条\n`;
+    }
+
+    // Dev field names
+    if (Object.keys(devFieldNames).length > 0) {
+      log += `\n🔧 开发者字段定义：\n`;
+      for (const [k, name] of Object.entries(devFieldNames)) {
+        log += `  ${k} → "${name}"\n`;
+      }
+    }
+
+    // Detailed field samples per message
+    log += `\n${'='.repeat(60)}\n`;
+    log += `📈 字段采样（前3个非空值）：\n`;
+    for (const [gn, fields] of Object.entries(fieldSamples)) {
+      const gname = MSG_NAMES[gn] || `msg_${gn}`;
+      log += `\n▶ globalMsg=${gn} (${gname}):\n`;
+      for (const [fn, samples] of Object.entries(fields)) {
+        if (String(fn).startsWith('DEV_')) {
+          const info = samples[0];
+          const fname = devFieldNames[`${info?.devIdx}_${info?.fNum}`] || fn;
+          log += `   DEV field ${fn.replace('DEV_DEV_','').replace('DEV_','')} [size=${info?.size}] "${fname}": ${samples.map(s=>typeof s==='object'?s.v:s).join(', ')}\n`;
+        } else {
+          const fname = (KNOWN_FIELDS[gn]||{})[fn] || `field_${fn}`;
+          let extra = '';
+          // 深度转换提示
+          if (fn==='108') extra = `  ← 潜水深度 ÷1000=${samples.map(v=>v/1000+'m').join(', ')}`;
+          if (fn==='29') extra = `  ← enhanced_alt ÷5-500=${samples.map(v=>Math.round((v/5-500)*10)/10+'m').join(', ')}`;
+          if (fn==='2' && gn==='20') extra = `  ← altitude ÷5-500=${samples.map(v=>Math.round((v/5-500)*10)/10+'m').join(', ')}`;
+          if (fn==='7' && gn==='18') extra = `  ← 时长 ÷1000=${samples.map(v=>Math.round(v/1000)+'s').join(', ')}`;
+          if (fn==='63') extra = `  ← avg_depth ÷1000=${samples.map(v=>v/1000+'m').join(', ')}`;
+          if (fn==='64') extra = `  ← max_depth ÷1000=${samples.map(v=>v/1000+'m').join(', ')}`;
+          log += `   field ${String(fn).padStart(3)} [${fname}]: ${samples.join(', ')}${extra}\n`;
+        }
+      }
+    }
+
+    log += `\n${'='.repeat(60)}\n`;
+    log += `\n✅ 诊断完成！请将上述内容发给开发者。\n`;
+    out.textContent = log;
+
+  } catch(e) {
+    document.getElementById('out').textContent = '❌ 错误: ' + e.message + '\n' + e.stack;
+  }
+};
+</script>
+</body>
+</html>
