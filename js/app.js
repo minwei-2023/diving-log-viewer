@@ -315,7 +315,9 @@ function renderImport(container) {
       <div id="parse-result"></div>
 
       <div style="margin-top:16px; display:flex; gap:10px">
-        <button class="btn btn-ghost" id="btn-manual-create">✏️ 手动创建记录</button>
+        <button class="btn btn-ghost" id="btn-manual-create" style="flex:1">✏️ 手动创建</button>
+        <button class="btn btn-primary" id="btn-batch-import" style="flex:1">📂 批量导入目录</button>
+        <input type="file" id="batch-file-input" webkitdirectory multiple style="display:none">
       </div>
     </div>`;
 
@@ -333,10 +335,13 @@ function renderImport(container) {
   });
 
   $('btn-manual-create').addEventListener('click', async () => {
-    const dive = createBlankDive();
-    const saved = await DB.saveDive(dive);
+    const d = createBlankDive();
+    const saved = await DB.saveDive(d);
     navigate('edit', { id: saved.id });
   });
+
+  $('btn-batch-import').addEventListener('click', () => $('batch-file-input').click());
+  $('batch-file-input').addEventListener('change', handleBatchImport);
 }
 
 async function handleFileSelect(e) {
@@ -1283,7 +1288,7 @@ async function renderSettings(container) {
 
       <div class="section-card">
         <div class="section-title"><span class="section-icon">ℹ️</span>关于</div>
-        <div class="form-row"><span class="form-label">版本</span><span class="form-value text-muted">1.3.1 (地图视图模式修复)</span></div>
+        <div class="form-row"><span class="form-label">版本</span><span class="form-value text-muted">1.4.0 (极速批量导入)</span></div>
         <div class="form-row"><span class="form-label">数据存储</span><span class="form-value text-muted">本地 IndexedDB</span></div>
         <div class="form-row"><span class="form-label">支持格式</span><span class="form-value text-muted">导入 FIT · 导出 UDDF</span></div>
       </div>
@@ -1470,6 +1475,184 @@ function createBlankDive() {
     rating: 0,
     notes: '',
   };
+}
+
+// ═══════════════════════════════════════════
+//  批量导入与后台补全
+// ═══════════════════════════════════════════
+async function handleBatchImport(e) {
+  const files = Array.from(e.target.files).filter(f => f.name.toLowerCase().endsWith('.fit'));
+  if (files.length === 0) return;
+  
+  const progObj = $('global-progress');
+  const progFill = $('global-progress-fill');
+  const progText = $('global-progress-text');
+  
+  progObj.classList.remove('hidden');
+  progText.textContent = `极速解析中...`;
+  progFill.style.width = '0%';
+
+  const existingDives = await DB.getAllDives();
+  const existingTimes = new Set(existingDives.map(d => d.startTime));
+  
+  let newCount = 0;
+  let skipped = 0;
+
+  for (let i = 0; i < files.length; i++) {
+    try {
+      const fitData = await FitParserWrapper.parse(files[i]);
+      
+      const dive = createBlankDive();
+      Object.assign(dive, fitData);
+      
+      if (existingTimes.has(dive.startTime)) {
+        skipped++;
+        continue;
+      }
+      
+      const dDate = new Date(dive.startTime);
+      const yyyy = dDate.getFullYear();
+      const mm = String(dDate.getMonth()+1).padStart(2, '0');
+      const dd = String(dDate.getDate()).padStart(2, '0');
+      const hh = String(dDate.getHours()).padStart(2, '0');
+      const min = String(dDate.getMinutes()).padStart(2, '0');
+      const timeStr = `${yyyy}${mm}${dd}_${hh}${min}`;
+      
+      const gps = dive.startLat ? true : (dive.profile && dive.profile.find(p => p.lat !== undefined));
+      
+      // 临时命名，并设置后台任务标志位
+      dive.site = { 
+        name: gps ? '正在获取位置...' : timeStr, 
+        country: '中国', 
+        waterType: 'salt' 
+      };
+      
+      if (gps) {
+        dive._geocoded = false; // 标记需要后台获取地理位置
+      }
+      
+      await DB.saveDive(dive);
+      existingTimes.add(dive.startTime);
+      newCount++;
+    } catch(err) {
+      console.error('Failed to parse file:', files[i].name, err);
+    }
+    
+    progFill.style.width = Math.round(((i + 1) / files.length) * 100) + '%';
+  }
+  
+  progText.textContent = `解析完成：新增 ${newCount} 条，跳过 ${skipped} 条`;
+  setTimeout(() => progObj.classList.add('hidden'), 2000);
+  
+  // 刷新主页
+  navigate('home');
+  // 启动后台队列
+  startBackgroundGeocoding();
+}
+
+async function startBackgroundGeocoding() {
+  if (State.bgTaskRunning) return; // 已经在跑了
+  State.bgTaskRunning = true;
+  
+  try {
+    const progObj = $('global-progress');
+    const progFill = $('global-progress-fill');
+    const progText = $('global-progress-text');
+    
+    while (true) {
+      const dives = await DB.getAllDives();
+      const pending = dives.filter(d => d._geocoded === false);
+      
+      if (pending.length === 0) {
+        break; // 队列处理完毕
+      }
+      
+      progObj.classList.remove('hidden');
+      const total = pending.length;
+      progText.textContent = `后台获取地理位置: 还剩 ${total} 条...`;
+      progFill.style.width = '100%';
+      
+      const dive = pending[0]; // 拿第一条出来处理
+      
+      let lat = dive.startLat;
+      let lng = dive.startLng;
+      if (!lat) {
+        const p = dive.profile && dive.profile.find(x => x.lat !== undefined);
+        if (p) { lat = p.lat; lng = p.lng; }
+      }
+      
+      let standardName = dive.site.name; // fallback
+      
+      if (lat && lng) {
+        let countryStr = '中国';
+        let displayRegion = '';
+        let siteName = '';
+        
+        // 1. 获取省市
+        try {
+          const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`, {
+            headers: { 'Accept-Language': 'zh-CN', 'User-Agent': 'Diving-Log-Viewer' }
+          });
+          const data = await res.json();
+          if (data && data.address) {
+            const a = data.address;
+            countryStr = a.country ? a.country.split(';')[0] : '中国';
+            displayRegion = a.village || a.town || a.city_district || a.city || a.county || a.province || '';
+            let fullName = a.amenity || a.leisure || a.tourism || displayRegion;
+            if (fullName && countryStr) siteName = fullName; // fallback site name
+          }
+        } catch (e) { console.error('Nominatim failed', e); }
+        
+        await new Promise(r => setTimeout(r, 1500)); // 限流
+        
+        // 2. 获取具体潜点
+        try {
+          const q = `[out:json];(node(around:5000,${lat},${lng})["sport"="scuba_diving"];way(around:5000,${lat},${lng})["sport"="scuba_diving"];node(around:5000,${lat},${lng})["scuba_diving:divespot"="yes"];);out tags;`;
+          const res = await fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(q));
+          const data = await res.json();
+          if (data && data.elements && data.elements.length > 0) {
+            siteName = data.elements[0].tags.name || siteName;
+          }
+        } catch (e) { console.error('Overpass failed', e); }
+        
+        await new Promise(r => setTimeout(r, 1500)); // 限流
+        
+        // 3. 组合命名
+        const dDate = new Date(dive.startTime);
+        const yyyy = dDate.getFullYear();
+        const mm = String(dDate.getMonth()+1).padStart(2, '0');
+        const dd = String(dDate.getDate()).padStart(2, '0');
+        const hh = String(dDate.getHours()).padStart(2, '0');
+        const min = String(dDate.getMinutes()).padStart(2, '0');
+        const timeStr = `${yyyy}${mm}${dd}_${hh}${min}`;
+        
+        const parts = [];
+        if (countryStr) parts.push(countryStr);
+        if (displayRegion && displayRegion !== siteName && displayRegion !== countryStr) parts.push(displayRegion);
+        if (siteName) parts.push(siteName);
+        parts.push(timeStr);
+        
+        dive.site.name = parts.join('-');
+        dive.site.country = countryStr;
+      } else {
+        dive.site.name = '无GPS数据';
+      }
+      
+      dive._geocoded = true;
+      await DB.saveDive(dive);
+      
+      // 如果当前正停留在主页列表或地图，触发轻量刷新
+      if (document.getElementById('home-list-container')) {
+        renderHome($('page-content'));
+      }
+    }
+    
+    progObj.classList.add('hidden');
+  } catch (err) {
+    console.error('Background Geocoding Error:', err);
+  } finally {
+    State.bgTaskRunning = false;
+  }
 }
 
 function init() {
