@@ -145,6 +145,8 @@ async function renderHome(container) {
   container.innerHTML = '<div class="spinner"></div>';
   const dives = await DB.getAllDives();
   State.dives = dives;
+  
+  if (!State.homeView) State.homeView = 'list';
 
   if (dives.length === 0) {
     container.innerHTML = `
@@ -156,7 +158,6 @@ async function renderHome(container) {
     return;
   }
 
-  // 按月分组
   const groups = {};
   dives.forEach(d => {
     const key = d.startTime ? new Date(d.startTime).toLocaleDateString('zh-CN', { year:'numeric', month:'long' }) : '未知日期';
@@ -164,7 +165,13 @@ async function renderHome(container) {
     groups[key].push(d);
   });
 
-  let html = '';
+  let html = `
+    <div class="view-toggle">
+      <button id="btn-view-list" class="${State.homeView === 'list' ? 'active' : ''}">📋 列表</button>
+      <button id="btn-view-map" class="${State.homeView === 'map' ? 'active' : ''}">🗺️ 地图</button>
+    </div>
+    <div id="home-list-container" style="display: ${State.homeView === 'list' ? 'block' : 'none'}">
+  `;
   let globalNum = dives.length;
 
   Object.entries(groups).forEach(([month, ds]) => {
@@ -210,15 +217,85 @@ async function renderHome(container) {
         </div>` : `<div class="card-tank">${incomplete}</div>`}
       </div>`;
     });
-    html += '</div>';
+    html += `</div>`;
   });
+  
+  html += `</div>
+    <div id="home-map" style="display: ${State.homeView === 'map' ? 'block' : 'none'}; width: 100%; height: calc(100vh - 150px); min-height: 400px; background: #1a1a1a; z-index: 1; border-radius: 8px; margin-bottom: 16px;"></div>
+  `;
 
   container.innerHTML = html;
 
-  // 绑定点击
+  // 绑定查看详情事件
   container.querySelectorAll('.dive-card').forEach(card => {
     card.addEventListener('click', () => navigate('edit', { id: card.dataset.id }));
   });
+
+  // 绑定视图切换
+  $('btn-view-list').addEventListener('click', () => {
+    State.homeView = 'list';
+    renderHome(container);
+  });
+  $('btn-view-map').addEventListener('click', () => {
+    State.homeView = 'map';
+    renderHome(container);
+  });
+
+  if (State.homeView === 'map') {
+    initHomeMap();
+  }
+}
+
+function initHomeMap() {
+  if (State.homeMap) {
+    State.homeMap.remove();
+  }
+  
+  // 修复 Leaflet 默认图标在 CDN 环境下加载 404 的问题
+  delete L.Icon.Default.prototype._getIconUrl;
+  L.Icon.Default.mergeOptions({
+    iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-icon-2x.png',
+    iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-icon.png',
+    shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-shadow.png',
+  });
+
+  const map = L.map('home-map').setView([20, 0], 2);
+  State.homeMap = map;
+
+  // 使用 Esri World Imagery (无道路自然卫星图)
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+    attribution: 'Tiles &copy; Esri',
+    maxZoom: 18
+  }).addTo(map);
+
+  const bounds = L.latLngBounds();
+  let hasMarkers = false;
+
+  State.dives.forEach(dive => {
+    const gps = dive.startLat ? { lat: dive.startLat, lng: dive.startLng } : (dive.profile && dive.profile.find(p => p.lat !== undefined));
+    if (gps) {
+      hasMarkers = true;
+      const marker = L.marker([gps.lat, gps.lng]).addTo(map);
+      bounds.extend([gps.lat, gps.lng]);
+      
+      const popupHtml = `
+        <div class="map-popup-title">${dive.site?.name || '未知潜点'}</div>
+        <div class="map-popup-text">${fmtDate(dive.startTime)} ${fmtTime(dive.startTime)}</div>
+        <div class="map-popup-text">最大深度: ${dive.maxDepth ? dive.maxDepth + 'm' : '—'}</div>
+        <button class="btn btn-primary btn-sm" onclick="navigate('edit', {id: '${dive.id}'})" style="margin:0; width:100%">查看详情</button>
+      `;
+      marker.bindPopup(popupHtml);
+    }
+  });
+
+  if (hasMarkers) {
+    map.fitBounds(bounds, { padding: [30, 30] });
+  }
+
+  // 延迟触发 resize 防止容器尺寸未及时更新导致灰屏
+  setTimeout(() => {
+    map.invalidateSize();
+  }, 300);
 }
 
 // ═══════════════════════════════════════════
@@ -1206,7 +1283,7 @@ async function renderSettings(container) {
 
       <div class="section-card">
         <div class="section-title"><span class="section-icon">ℹ️</span>关于</div>
-        <div class="form-row"><span class="form-label">版本</span><span class="form-value text-muted">1.2.4 (修复返回按钮)</span></div>
+        <div class="form-row"><span class="form-label">版本</span><span class="form-value text-muted">1.3.1 (地图视图模式修复)</span></div>
         <div class="form-row"><span class="form-label">数据存储</span><span class="form-value text-muted">本地 IndexedDB</span></div>
         <div class="form-row"><span class="form-label">支持格式</span><span class="form-value text-muted">导入 FIT · 导出 UDDF</span></div>
       </div>

@@ -689,3 +689,52 @@ textarea.form-input {
 ::-webkit-scrollbar { width: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+/* ©¤©¤©¤ View Toggle & Map ©¤©¤©¤ */
+.view-toggle {
+  display: flex;
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin: 16px;
+  overflow: hidden;
+}
+.view-toggle button {
+  flex: 1;
+  padding: 10px 0;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.view-toggle button.active {
+  background: var(--primary);
+  color: #fff;
+}
+#home-map {
+  width: 100%;
+  height: calc(100vh - 160px);
+  background: var(--bg);
+  z-index: 10;
+}
+.leaflet-popup-content-wrapper, .leaflet-popup-tip {
+  background: var(--card-bg);
+  color: var(--text);
+}
+.leaflet-popup-content {
+  margin: 12px;
+}
+.map-popup-title {
+  font-weight: bold;
+  font-size: 14px;
+  margin-bottom: 4px;
+  color: var(--primary-light);
+}
+.map-popup-text {
+  font-size: 13px;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+}
+
