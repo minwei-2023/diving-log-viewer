@@ -124,7 +124,7 @@ function updateHeader(page, params) {
   const title = $('page-title');
 
   const pages = {
-    home:     { title: '我的潜水日志', back: false, fab: true,  settings: true  },
+    home:     { title: 'Diving Log Viewer', back: false, fab: true,  settings: true  },
     import:   { title: '导入 FIT 文件',  back: true,  fab: false, settings: false },
     edit:     { title: '编辑潜水记录',   back: true,  fab: false, settings: false },
     chart:    { title: '深度剖面',       back: true,  fab: false, settings: false },
@@ -332,7 +332,7 @@ async function processFitFile(file) {
           </div>
         </div>
         ${!fitData._hasDepth ? '<p class="text-warning" style="margin-top:12px;font-size:13px">⚠ 未找到深度剖面数据，可能是文件版本较旧。基础信息已导入，请手动确认。</p>' : ''}
-        <button class="btn btn-primary" id="btn-save-import" style="margin-top:16px">保存并继续编辑</button>
+        <button class="btn btn-primary" id="btn-save-import" style="margin-top:16px" ${gpsPoint ? 'disabled' : ''}>${gpsPoint ? '正在查询地理位置...' : '保存并继续编辑'}</button>
       </div>`;
 
     if (gpsPoint) {
@@ -343,25 +343,36 @@ async function processFitFile(file) {
         })
           .then(res => res.json())
           .then(data => {
-            let locName = '';
+            let displayRegion = '';
             if (data && data.address) {
               const a = data.address;
-              locName = a.amenity || a.leisure || a.tourism || a.village || a.town || a.city_district || a.city || a.county || '';
+              // 国家：处理 "泰国;泰國" 这种格式
+              const countryStr = a.country ? a.country.split(';')[0] : '中国';
+              // 地点：取岛、镇、市、省级别，不要具体的地标(amenity)
+              displayRegion = a.village || a.town || a.city_district || a.city || a.county || a.province || '';
               
               // 自动填充国家和地点到 fitData
               fitData.site = {
-                name: locName,
-                country: a.country || '中国',
+                name: displayRegion,
+                country: countryStr,
                 waterType: 'salt'
               };
 
-              if (locName && a.country) locName += ', ' + a.country;
-              else if (!locName && data.display_name) locName = data.display_name.split(',')[0];
+              let fullName = a.amenity || a.leisure || a.tourism || displayRegion;
+              if (fullName && countryStr) fullName += ', ' + countryStr;
+              else if (!fullName && data.display_name) fullName = data.display_name.split(',')[0];
+              locSpan.textContent = fullName ? `(${fullName})` : '(未知位置)';
             }
-            locSpan.textContent = locName ? `(${locName})` : '(未知位置)';
           })
           .catch(() => {
             locSpan.textContent = '';
+          })
+          .finally(() => {
+            const btn = $('btn-save-import');
+            if (btn) {
+              btn.disabled = false;
+              btn.textContent = '保存并继续编辑';
+            }
           });
       }
     }
@@ -755,7 +766,35 @@ function bindEditEvents(dive) {
            listContainer.innerHTML = sites.map(s => `<span class="osm-tag" style="background:var(--primary-color);color:#fff;padding:6px 10px;border-radius:6px;font-size:13px;cursor:pointer;">${s}</span>`).join('');
            listContainer.querySelectorAll('.osm-tag').forEach(tag => {
              tag.addEventListener('click', () => {
-                $('f-site').value = tag.textContent;
+                const country = $('f-country').value || '';
+                const location = $('f-site').value || '';
+                const siteName = tag.textContent;
+                
+                let timeStr = '';
+                if (dive.startTime) {
+                  const d = new Date(dive.startTime);
+                  const yyyy = d.getFullYear();
+                  const mm = String(d.getMonth()+1).padStart(2, '0');
+                  const dd = String(d.getDate()).padStart(2, '0');
+                  const hh = String(d.getHours()).padStart(2, '0');
+                  const min = String(d.getMinutes()).padStart(2, '0');
+                  timeStr = `${yyyy}${mm}${dd}_${hh}${min}`;
+                }
+                
+                const parts = [];
+                if (country) parts.push(country);
+                // 防止地点和潜点名字完全一样导致重复
+                if (location && location !== siteName && location !== country) parts.push(location);
+                parts.push(siteName);
+                if (timeStr) parts.push(timeStr);
+                
+                const standardName = parts.join('-');
+                
+                if (confirm(`是否修改名字为标准格式？\n\n建议格式：${standardName}\n(国家-地点-潜点-开始时间)`)) {
+                   $('f-site').value = standardName;
+                } else {
+                   $('f-site').value = siteName;
+                }
                 listContainer.remove();
              });
            });
@@ -1167,7 +1206,7 @@ async function renderSettings(container) {
 
       <div class="section-card">
         <div class="section-title"><span class="section-icon">ℹ️</span>关于</div>
-        <div class="form-row"><span class="form-label">版本</span><span class="form-value text-muted">1.2.1</span></div>
+        <div class="form-row"><span class="form-label">版本</span><span class="form-value text-muted">1.2.4 (修复返回按钮)</span></div>
         <div class="form-row"><span class="form-label">数据存储</span><span class="form-value text-muted">本地 IndexedDB</span></div>
         <div class="form-row"><span class="form-label">支持格式</span><span class="form-value text-muted">导入 FIT · 导出 UDDF</span></div>
       </div>
