@@ -1685,6 +1685,40 @@ function init() {
       console.error('Check shared file error:', e);
     }
   }, 500);
+
+  // 启动后台重新计算深度数据迁移 (无缝修复已有数据的最大深度)
+  setTimeout(async () => {
+    try {
+      const allDives = await DB.getAllDives();
+      let updated = false;
+      for (const dive of allDives) {
+        if (dive.profile && dive.profile.length > 0) {
+          const depthsArr = dive.profile.map(p => p.depth).filter(d => d !== undefined);
+          if (depthsArr.length > 0) {
+            const computedMax = Math.max(...depthsArr);
+            const computedAvg = depthsArr.reduce((s, v) => s + v, 0) / depthsArr.length;
+            const newMax = parseFloat(computedMax.toFixed(1));
+            const newAvg = parseFloat(computedAvg.toFixed(1));
+            
+            const profileDuration = dive.profile.length ? dive.profile[dive.profile.length - 1].time : 0;
+            const newDuration = profileDuration > 0 ? Math.round(profileDuration) : dive.duration;
+            
+            // 如果原值不准则更新
+            if (dive.maxDepth !== newMax || dive.avgDepth !== newAvg || dive.duration !== newDuration) {
+              dive.maxDepth = newMax;
+              dive.avgDepth = newAvg;
+              dive.duration = newDuration;
+              await DB.saveDive(dive);
+              updated = true;
+            }
+          }
+        }
+      }
+      if (updated && document.getElementById('home-list-container')) {
+        renderHome($('page-content'));
+      }
+    } catch(e) { console.error('Migration error:', e); }
+  }, 2000);
 }
 
 document.addEventListener('DOMContentLoaded', init);

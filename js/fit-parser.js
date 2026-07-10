@@ -330,17 +330,12 @@ window.FitParserWrapper = (function () {
       const s63 = values[63];
       if (s63 && !isInvalid(0x86, s63.v)) sess.avgDepth = s63.v / 1000;
 
-      // max_depth field 64
-      // 标准 FIT: uint32 size=4, 单位 mm ÷1000 = 米
-      // Zepp 专有:  uint8  size=1, 单位 dm ÷10  = 米（如 103 → 10.3m）
+      // 注：不再使用 Zepp 的非标准 size=1 字段来推断 session.maxDepth
+      // 因为 Zepp 可能把平均深度存到了原先的 max_depth (64) 字段里。
+      // 我们统一通过 profile (深度采样点) 来计算 maxDepth 和 avgDepth。
       const s64 = values[64];
       if (s64 && s64.v !== null) {
-        const sz64 = s64.size || 4;
-        if (sz64 === 1 && s64.v !== 0xFF) {
-          // Zepp uint8 格式：单位是 dm（分米），÷10 = 米
-          sess.maxDepth = s64.v / 10;
-        } else if (sz64 >= 4 && !isInvalid(0x86, s64.v)) {
-          // 标准 FIT uint32 格式：单位是 mm，÷1000 = 米
+        if (s64.size >= 4 && !isInvalid(0x86, s64.v)) {
           sess.maxDepth = s64.v / 1000;
         }
       }
@@ -391,22 +386,20 @@ window.FitParserWrapper = (function () {
         : null;
 
       // 最大/平均深度
-      const depthsArr = profile.map(p => p.depth);
-      const maxDepth = session.maxDepth
-        ?? (depthsArr.length ? Math.max(...depthsArr) : 0);
-      const avgDepth = session.avgDepth
-        ?? (depthsArr.length
-          ? depthsArr.reduce((s, v) => s + v, 0) / depthsArr.length
-          : 0);
+      const depthsArr = profile.map(p => p.depth).filter(d => d !== undefined);
+      const computedMaxDepth = depthsArr.length ? Math.max(...depthsArr) : 0;
+      const computedAvgDepth = depthsArr.length ? (depthsArr.reduce((s, v) => s + v, 0) / depthsArr.length) : 0;
+      
+      const maxDepth = computedMaxDepth > 0 ? computedMaxDepth : (session.maxDepth || 0);
+      const avgDepth = computedAvgDepth > 0 ? computedAvgDepth : (session.avgDepth || 0);
 
       const startTime = session.startTime
         || (startRawTs !== null
           ? new Date((startRawTs + FIT_EPOCH) * 1000).toISOString()
           : new Date().toISOString());
 
-      const duration = session.totalElapsedTime
-        || session.totalTimerTime
-        || (profile.length ? profile[profile.length - 1].time : 0);
+      const profileDuration = profile.length ? profile[profile.length - 1].time : 0;
+      let duration = profileDuration > 0 ? profileDuration : (session.totalElapsedTime || session.totalTimerTime || 0);
 
       return {
         startTime,
