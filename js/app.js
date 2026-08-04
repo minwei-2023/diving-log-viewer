@@ -209,7 +209,6 @@ async function renderHome(container) {
       const hasT  = dive.tank?.pressureBegin;
       const pct   = hasT ? Math.round(((dive.tank.pressureEnd || 0) / dive.tank.pressureBegin) * 100) : null;
       const stars = dive.rating ? '⭐'.repeat(dive.rating) : '';
-      const incomplete = !hasT ? '<span class="card-incomplete">⚠ 未填写气瓶</span>' : '';
 
       html += `
       <div class="dive-card" data-id="${dive.id}">
@@ -242,7 +241,7 @@ async function renderHome(container) {
           <span>${dive.tank.pressureBegin}→${dive.tank.pressureEnd || '?'}bar</span>
           <div class="tank-bar"><div class="tank-fill" style="width:${pct}%"></div></div>
           ${sac ? `<span>${sac.sac}L/min</span>` : ''}
-        </div>` : `<div class="card-tank">${incomplete}</div>`}
+        </div>` : ''}
       </div>`;
     });
     html += `</div>`;
@@ -329,9 +328,32 @@ function initHomeMap() {
 // ═══════════════════════════════════════════
 //  导入页
 // ═══════════════════════════════════════════
-function renderImport(container) {
+async function renderImport(container) {
+  let templates = await DB.getAllTemplates();
+  if (templates.length === 0) {
+    const defaultTpl = {
+      id: 'default-tpl',
+      name: '缺省模板',
+      tank: { volume: 12, gasMix: 'air', o2Percent: 21, pressureBegin: null, pressureEnd: null },
+      equipment: { suit: 'wet3', weight: 3, bcd: '', regulator: '' },
+      environment: { visibility: null, current: 'none', surfaceTemp: null }
+    };
+    await DB.saveTemplate(defaultTpl);
+    templates = await DB.getAllTemplates();
+  }
+  State.templates = templates;
+
+  const tplOptions = templates.map(t => `<option value="${t.id}" ${t.name === '缺省模板' ? 'selected' : ''}>${t.name}</option>`).join('');
+
   container.innerHTML = `
     <div class="import-page">
+      <div style="margin-bottom: 16px; padding: 12px; background: var(--bg-card); border-radius: 8px;">
+        <span style="font-size: 14px; color: var(--text-muted); margin-bottom: 8px; display: block;">导入时应用模板（可选）：</span>
+        <select class="form-input" id="import-tpl-select">
+          <option value="">— 不应用模板 —</option>
+          ${tplOptions}
+        </select>
+      </div>
       <div class="info-banner">
         👉 导出潜水记录为 <strong>.fit</strong> 格式 -> 将文件拖拽到此处，或点击选择上传
       </div>
@@ -351,7 +373,28 @@ function renderImport(container) {
       </div>
     </div>`;
 
-  $('drop-zone').addEventListener('click', () => $('file-input').click());
+  $('drop-zone').addEventListener('click', async () => {
+    if (window.showOpenFilePicker) {
+      try {
+        const opts = {
+          types: [{ description: 'FIT files', accept: { '*/*': ['.fit', '.FIT'] } }]
+        };
+        const lastHandle = await DB.getSetting('lastFitFileHandle');
+        if (lastHandle) opts.startIn = lastHandle;
+        const [fileHandle] = await window.showOpenFilePicker(opts);
+        await DB.setSetting('lastFitFileHandle', fileHandle);
+        const file = await fileHandle.getFile();
+        await processFitFile(file);
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          console.error(err);
+          $('file-input').click();
+        }
+      }
+    } else {
+      $('file-input').click();
+    }
+  });
   $('file-input').addEventListener('change', handleFileSelect);
 
   // 拖放（桌面）
@@ -366,15 +409,73 @@ function renderImport(container) {
 
   $('btn-manual-create').addEventListener('click', async () => {
     const d = createBlankDive();
+    applySelectedTemplate(d);
     const saved = await DB.saveDive(d);
     navigate('edit', { id: saved.id });
   });
 
-  $('btn-batch-import').addEventListener('click', () => $('batch-file-input').click());
-  $('batch-file-input').addEventListener('change', handleBatchImport);
+  $('btn-batch-import').addEventListener('click', async () => {
+    if (window.showDirectoryPicker) {
+      try {
+        const opts = { mode: 'read' };
+        const lastHandle = await DB.getSetting('lastBatchDir');
+        if (lastHandle) opts.startIn = lastHandle;
+        const dirHandle = await window.showDirectoryPicker(opts);
+        await DB.setSetting('lastBatchDir', dirHandle);
+        const files = [];
+        async function scanFiles(handle) {
+          for await (const entry of handle.values()) {
+            if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.fit')) {
+              files.push(await entry.getFile());
+            } else if (entry.kind === 'directory') {
+              await scanFiles(entry);
+            }
+          }
+        }
+        await scanFiles(dirHandle);
+        processBatchFiles(files);
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          console.error(err);
+          $('batch-file-input').click();
+        }
+      }
+    } else {
+      $('batch-file-input').click();
+    }
+  });
   
-  $('btn-uddf-import').addEventListener('click', () => $('uddf-file-input').click());
-  $('uddf-file-input').addEventListener('change', handleUddfImport);
+  $('batch-file-input').addEventListener('change', (e) => {
+    const files = Array.from(e.target.files).filter(f => f.name.toLowerCase().endsWith('.fit'));
+    processBatchFiles(files);
+  });
+  
+  $('btn-uddf-import').addEventListener('click', async () => {
+    if (window.showOpenFilePicker) {
+      try {
+        const opts = {
+          multiple: true,
+          types: [{ description: 'UDDF files', accept: { '*/*': ['.xml', '.uddf'] } }]
+        };
+        const lastHandle = await DB.getSetting('lastUddfFileHandle');
+        if (lastHandle) opts.startIn = lastHandle;
+        const fileHandles = await window.showOpenFilePicker(opts);
+        if (fileHandles.length > 0) {
+          await DB.setSetting('lastUddfFileHandle', fileHandles[0]);
+        }
+        const files = await Promise.all(fileHandles.map(h => h.getFile()));
+        processUddfFiles(files);
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          console.error(err);
+          $('uddf-file-input').click();
+        }
+      }
+    } else {
+      $('uddf-file-input').click();
+    }
+  });
+  $('uddf-file-input').addEventListener('change', (e) => processUddfFiles(e.target.files));
 }
 
 async function handleFileSelect(e) {
@@ -542,6 +643,7 @@ async function processFitFile(file) {
     $('btn-save-import').addEventListener('click', async () => {
       const dive = createBlankDive();
       Object.assign(dive, fitData);
+      applySelectedTemplate(dive);
       const saved = await DB.saveDive(dive);
       navigate('edit', { id: saved.id });
     });
@@ -1040,9 +1142,12 @@ function bindEditEvents(dive) {
       }
       if (tpl.equipment) {
         if (tpl.equipment.suit) $('f-suit').value = tpl.equipment.suit;
-        if (tpl.equipment.weight) $('f-weight').value = tpl.equipment.weight;
+        if (tpl.equipment.weight !== undefined) $('f-weight').value = tpl.equipment.weight;
         if (tpl.equipment.bcd) $('f-bcd').value = tpl.equipment.bcd;
         if (tpl.equipment.regulator) $('f-reg').value = tpl.equipment.regulator;
+      }
+      if (tpl.environment) {
+        if (tpl.environment.current) $('f-current').value = tpl.environment.current;
       }
       showToast(`✅ 已载入模板：${tpl.name}`);
       updateSAC();
@@ -1070,6 +1175,7 @@ function bindEditEvents(dive) {
       name,
       tank: data.tank,
       equipment: data.equipment,
+      environment: { current: data.environment.current }
     });
     showToast('✅ 模板已保存');
   });
@@ -1397,11 +1503,34 @@ async function renderSettings(container) {
     const dives = await DB.getAllDives();
     const jsonStr = JSON.stringify(dives, null, 2);
     const dt = new Date().toISOString().slice(0, 10);
+    const filename = `divelog_backup_${dt}.json`;
     const blob = new Blob([jsonStr], { type: 'application/json' });
+
+    if (window.showSaveFilePicker) {
+      try {
+        const opts = {
+          suggestedName: filename,
+          types: [{ description: 'JSON File', accept: { 'application/json': ['.json'] } }]
+        };
+        const lastHandle = await DB.getSetting('lastExportHandle');
+        if (lastHandle) opts.startIn = lastHandle;
+        const fileHandle = await window.showSaveFilePicker(opts);
+        await DB.setSetting('lastExportHandle', fileHandle);
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        showToast('💾 备份已下载');
+        return;
+      } catch (err) {
+        if (err.name !== 'AbortError') console.error(err);
+        else return;
+      }
+    }
+
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `divelog_backup_${dt}.json`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -1410,13 +1539,36 @@ async function renderSettings(container) {
   });
 
   // 恢复 JSON
-  $('btn-restore-json').addEventListener('click', () => {
-    $('restore-input').click();
+  $('btn-restore-json').addEventListener('click', async () => {
+    if (window.showOpenFilePicker) {
+      try {
+        const opts = {
+          types: [{ description: 'JSON files', accept: { 'application/json': ['.json'] } }]
+        };
+        const lastHandle = await DB.getSetting('lastExportHandle');
+        if (lastHandle) opts.startIn = lastHandle;
+        const [fileHandle] = await window.showOpenFilePicker(opts);
+        await DB.setSetting('lastExportHandle', fileHandle);
+        const file = await fileHandle.getFile();
+        await handleJsonRestore(file);
+      } catch (err) {
+        if (err.name !== 'AbortError') {
+          console.error(err);
+          $('restore-input').click();
+        }
+      }
+    } else {
+      $('restore-input').click();
+    }
   });
+
   $('restore-input').addEventListener('change', async e => {
     const file = e.target.files[0];
     e.target.value = '';
-    if (!file) return;
+    if (file) await handleJsonRestore(file);
+  });
+
+  async function handleJsonRestore(file) {
     const ok = await showModal('恢复数据将导入备份文件中的记录，是否继续？');
     if (!ok) return;
 
@@ -1436,7 +1588,7 @@ async function renderSettings(container) {
     } catch (err) {
       showToast('❌ 恢复失败：' + err.message);
     }
-  });
+  }
 
   // 删除模板
   $('tpl-list').addEventListener('click', async e => {
@@ -1555,11 +1707,28 @@ function createBlankDive() {
   };
 }
 
+function applySelectedTemplate(dive) {
+  const select = $('import-tpl-select');
+  if (!select || !select.value) return;
+  const tplId = select.value;
+  const tpl = State.templates.find(t => t.id === tplId);
+  if (!tpl) return;
+  
+  if (tpl.tank) {
+    dive.tank = { ...dive.tank, ...tpl.tank };
+  }
+  if (tpl.equipment) {
+    dive.equipment = { ...dive.equipment, ...tpl.equipment };
+  }
+  if (tpl.environment) {
+    dive.environment = { ...dive.environment, ...tpl.environment };
+  }
+}
+
 // ═══════════════════════════════════════════
 //  批量导入与后台补全
 // ═══════════════════════════════════════════
-async function handleBatchImport(e) {
-  const files = Array.from(e.target.files).filter(f => f.name.toLowerCase().endsWith('.fit'));
+async function processBatchFiles(files) {
   if (files.length === 0) return;
   
   const progObj = $('global-progress');
@@ -1582,6 +1751,7 @@ async function handleBatchImport(e) {
       
       const dive = createBlankDive();
       Object.assign(dive, fitData);
+      applySelectedTemplate(dive);
       
       if (existingTimes.has(dive.startTime)) {
         skipped++;
@@ -1745,8 +1915,7 @@ async function startBackgroundGeocoding() {
 // ═══════════════════════════════════════════
 //  UDDF 导入与智能合并
 // ═══════════════════════════════════════════
-async function handleUddfImport(e) {
-  const files = e.target.files;
+async function processUddfFiles(files) {
   if (!files || files.length === 0) return;
   
   const progObj = $('global-progress');

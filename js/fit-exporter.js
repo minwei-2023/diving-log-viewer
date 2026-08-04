@@ -4,7 +4,7 @@
  */
 
 window.FITExporter = {
-  export(dive, filename = 'dive.fit') {
+  async export(dive, filename = 'dive.fit') {
     const EPOCH = 631065600;
     const startTs = Math.round(new Date(dive.startTime).getTime() / 1000) - EPOCH;
     const endTs = startTs + Math.round(dive.duration);
@@ -150,14 +150,35 @@ window.FITExporter = {
     // --- 生成并下载 ---
     const finalBuffer = buffer.slice(0, offset);
     const blob = new Blob([finalBuffer], { type: 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
     
     if (/iPad|iPhone|iPod/.test(navigator.userAgent) && navigator.share) {
+      const url = URL.createObjectURL(blob);
       const file = new File([blob], filename, { type: 'application/octet-stream' });
       navigator.share({ title: 'FIT 潜水记录', files: [file] }).catch(() => window.open(url, '_blank'));
       return;
     }
 
+    if (window.showSaveFilePicker) {
+      try {
+        const opts = {
+          suggestedName: filename,
+          types: [{ description: 'FIT File', accept: { 'application/octet-stream': ['.fit'] } }]
+        };
+        const lastHandle = await DB.getSetting('lastExportHandle');
+        if (lastHandle) opts.startIn = lastHandle;
+        const fileHandle = await window.showSaveFilePicker(opts);
+        await DB.setSetting('lastExportHandle', fileHandle);
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return;
+      } catch (err) {
+        if (err.name !== 'AbortError') console.error(err);
+        else return;
+      }
+    }
+
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;

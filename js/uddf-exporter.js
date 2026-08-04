@@ -22,12 +22,12 @@ window.UDDFExporter = {
   /**
    * 触发文件下载（Android Chrome / Desktop）
    */
-  downloadFile(xmlStr, filename) {
+  async downloadFile(xmlStr, filename) {
     const blob = new Blob([xmlStr], { type: 'application/xml;charset=utf-8' });
-    const url  = URL.createObjectURL(blob);
 
     // iOS Safari: 使用 navigator.share 或新标签页
     if (/iPad|iPhone|iPod/.test(navigator.userAgent)) {
+      const url  = URL.createObjectURL(blob);
       if (navigator.share) {
         const file = new File([blob], filename, { type: 'application/xml' });
         navigator.share({
@@ -43,7 +43,31 @@ window.UDDFExporter = {
       return;
     }
 
-    // Android / Desktop
+    if (window.showSaveFilePicker) {
+      try {
+        const opts = {
+          suggestedName: filename,
+          types: [{
+            description: 'UDDF / XML File',
+            accept: { 'application/xml': ['.uddf', '.xml'] },
+          }],
+        };
+        const lastHandle = await DB.getSetting('lastExportHandle');
+        if (lastHandle) opts.startIn = lastHandle;
+        const fileHandle = await window.showSaveFilePicker(opts);
+        await DB.setSetting('lastExportHandle', fileHandle);
+        const writable = await fileHandle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        return;
+      } catch (err) {
+        if (err.name !== 'AbortError') console.error(err);
+        else return;
+      }
+    }
+
+    // Android / Desktop Fallback
+    const url  = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
