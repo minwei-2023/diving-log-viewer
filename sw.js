@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dive-log-v10';
+const CACHE_NAME = 'dive-log-v12';
 
 const PRECACHE_ASSETS = [
   './',
@@ -87,10 +87,10 @@ self.addEventListener('fetch', event => {
 async function navigationHandler(request) {
   const cached = await caches.match(request, { ignoreSearch: true });
   if (cached) {
-    // 后台更新缓存，保证在线时拿到最新版
     fetch(request).then(resp => {
       if (isCacheable(resp)) {
-        caches.open(CACHE_NAME).then(cache => cache.put(request, resp));
+        const c = resp.clone();
+        caches.open(CACHE_NAME).then(cache => cache.put(request, c));
       }
     }).catch(() => {});
     return cached;
@@ -98,17 +98,19 @@ async function navigationHandler(request) {
 
   try {
     const resp = await fetch(request);
+    const c = resp.clone();
     if (isCacheable(resp)) {
-      caches.open(CACHE_NAME).then(cache => cache.put(request, resp.clone()));
+      caches.open(CACHE_NAME).then(cache => cache.put(request, c));
     }
     return resp;
   } catch (err) {
-    return (await caches.match('./index.html', { ignoreSearch: true })) || Response.error();
+    const fallback = await caches.match('./', { ignoreSearch: true }) || 
+                     await caches.match('./index.html', { ignoreSearch: true });
+    return fallback || Response.error();
   }
 }
 
 async function staticHandler(request, url) {
-  // 静态资源文件: 忽略查询参数(处理 ?v= 版本号); 其余请求(API/瓦片)精确匹配
   const cached = isStaticAsset(url)
     ? await caches.match(request, { ignoreSearch: true })
     : await caches.match(request);
@@ -116,7 +118,8 @@ async function staticHandler(request, url) {
   if (cached) {
     fetch(request).then(resp => {
       if (isCacheable(resp)) {
-        caches.open(CACHE_NAME).then(cache => cache.put(request, resp));
+        const c = resp.clone();
+        caches.open(CACHE_NAME).then(cache => cache.put(request, c));
       }
     }).catch(() => {});
     return cached;
@@ -124,8 +127,9 @@ async function staticHandler(request, url) {
 
   try {
     const resp = await fetch(request);
+    const c = resp.clone();
     if (isCacheable(resp)) {
-      caches.open(CACHE_NAME).then(cache => cache.put(request, resp.clone()));
+      caches.open(CACHE_NAME).then(cache => cache.put(request, c));
     }
     return resp;
   } catch (err) {
