@@ -142,12 +142,14 @@ window.UDDFExporter = {
     const pBegin = dive.tank?.pressureBegin ? dive.tank.pressureBegin * 100000 : null;
     const pEnd   = dive.tank?.pressureEnd   ? dive.tank.pressureEnd   * 100000 : null;
 
-    // 剖面采样点
-    const samples = (dive.profile || []).map(p =>
+    // 剖面采样点（只导出有深度数据的点）
+    const samples = (dive.profile || [])
+      .filter(p => p.depth !== undefined && p.depth !== null)
+      .map(p =>
       `        <waypoint>
           <divetime>${Math.round(p.time)}</divetime>
           <depth>${p.depth.toFixed(2)}</depth>
-          ${p.temp !== null ? `<temperature>${(p.temp + 273.15).toFixed(2)}</temperature>` : ''}
+          ${p.temp != null ? `<temperature>${(p.temp + 273.15).toFixed(2)}</temperature>` : ''}
         </waypoint>`
     ).join('\n');
 
@@ -183,7 +185,7 @@ ${samples}
           ${dive.waterTemp ? `<watertemperature>${(dive.waterTemp + 273.15).toFixed(2)}</watertemperature>` : ''}
           ${dive.environment?.surfaceTemp ? `<surfacetemperature>${(dive.environment.surfaceTemp + 273.15).toFixed(2)}</surfacetemperature>` : ''}
           ${dive.rating ? `<rating><ratingvalue>${dive.rating}</ratingvalue></rating>` : ''}
-          ${dive.notes ? `<notes><text>${this._esc(dive.notes)}</text></notes>` : ''}
+          ${(dive.notes || dive.updatedAt) ? `<notes><text>${this._esc(dive.notes || '')}${dive.updatedAt ? `\n__updatedAt:${dive.updatedAt}__` : ''}</text></notes>` : ''}
           ${dive.equipment?.weight ? `<equipment>
             <weight>
               <weightquantity>${dive.equipment.weight}</weightquantity>

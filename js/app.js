@@ -20,6 +20,34 @@ const State = {
 // ═══════════════════════════════════════════
 const $ = id => document.getElementById(id);
 
+// ═══════════════════════════════════════════
+//  本地潜点库 (SSI Dive Sites)
+// ═══════════════════════════════════════════
+const toRad = d => d * Math.PI / 180;
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2 +
+            Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function findNearbyDiveSites(lat, lng, maxKm = 5) {
+  if (typeof DIVE_SITES_DB === 'undefined' || lat == null || lng == null) return [];
+  const { latitude, longitude } = { latitude: +lat, longitude: +lng };
+  return DIVE_SITES_DB
+    .map(s => ({ site: s, d: haversineKm(latitude, longitude, s.lat, s.lng) }))
+    .filter(x => x.d <= maxKm)
+    .sort((a, b) => a.d - b.d)
+    .map(x => x.site);
+}
+
+function findNearestDiveSite(lat, lng, maxKm = 5) {
+  const hits = findNearbyDiveSites(lat, lng, maxKm);
+  return hits.length ? hits[0] : null;
+}
+
 function showToast(msg, duration = 2500) {
   const toast = $('toast');
   toast.textContent = msg;
@@ -251,12 +279,12 @@ function initHomeMap() {
     State.homeMap.remove();
   }
   
-  // 修复 Leaflet 默认图标在 CDN 环境下加载 404 的问题
+  // 修复 Leaflet 默认图标加载 404 的问题 (使用本地图标, 支持离线)
   delete L.Icon.Default.prototype._getIconUrl;
   L.Icon.Default.mergeOptions({
-    iconRetinaUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-icon-2x.png',
-    iconUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-icon.png',
-    shadowUrl: 'https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/images/marker-shadow.png',
+    iconRetinaUrl: 'vendor/leaflet/images/marker-icon-2x.png',
+    iconUrl: 'vendor/leaflet/images/marker-icon.png',
+    shadowUrl: 'vendor/leaflet/images/marker-shadow.png',
   });
 
   const map = L.map('home-map').setView([20, 0], 2);
@@ -316,8 +344,10 @@ function renderImport(container) {
 
       <div style="margin-top:16px; display:flex; gap:10px">
         <button class="btn btn-ghost" id="btn-manual-create" style="flex:1">✏️ 手动创建</button>
-        <button class="btn btn-primary" id="btn-batch-import" style="flex:1">📂 批量导入目录</button>
+        <button class="btn btn-primary" id="btn-batch-import" style="flex:1">📂 批量导入 (.fit)</button>
+        <button class="btn btn-secondary" id="btn-uddf-import" style="flex:1">📥 导入 UDDF</button>
         <input type="file" id="batch-file-input" webkitdirectory multiple style="display:none">
+        <input type="file" id="uddf-file-input" accept=".xml,.uddf" multiple style="display:none">
       </div>
     </div>`;
 
@@ -342,6 +372,9 @@ function renderImport(container) {
 
   $('btn-batch-import').addEventListener('click', () => $('batch-file-input').click());
   $('batch-file-input').addEventListener('change', handleBatchImport);
+  
+  $('btn-uddf-import').addEventListener('click', () => $('uddf-file-input').click());
+  $('uddf-file-input').addEventListener('change', handleUddfImport);
 }
 
 async function handleFileSelect(e) {
@@ -368,6 +401,20 @@ async function processFitFile(file) {
       ? { lat: fitData.startLat, lng: fitData.startLng }
       : (fitData.profile ? fitData.profile.find(function(p) { return p.lat !== undefined; }) : null);
     const gpsCount = fitData.gpsCount || 0;
+
+    // SSI 潜点就近匹配（离线、即时、可给出备选与置信度）
+    let siteMatch = null;
+    if (gpsPoint && typeof DiveSiteFinder !== 'undefined') {
+      siteMatch = DiveSiteFinder.matchDiveSite(gpsPoint.lat, gpsPoint.lng);
+      if (siteMatch && siteMatch.best && siteMatch.best.confidence !== 'none') {
+        fitData.site = fitData.site || { waterType: 'salt' };
+        fitData.site.name = siteMatch.best.site.name;
+        if (siteMatch.best.site.countryZh && (!fitData.site.country || fitData.site.country === '中国')) {
+          fitData.site.country = siteMatch.best.site.countryZh;
+        }
+      }
+    }
+
     if (gpsPoint) {
       const mapLink = `https://www.openstreetmap.org/?mlat=${gpsPoint.lat}&mlon=${gpsPoint.lng}#map=16/${gpsPoint.lat}/${gpsPoint.lng}`;
       gpsHtml += `<div class="preview-item" style="grid-column:span 2">
@@ -375,6 +422,24 @@ async function processFitFile(file) {
         <span class="pval">
           <a href="${mapLink}" target="_blank" style="color:var(--primary-color);text-decoration:none;">${gpsPoint.lat.toFixed(5)}, ${gpsPoint.lng.toFixed(5)}</a>
           <span id="gps-location-name" style="margin-left:8px;font-size:0.9em;color:var(--text-muted);">正在查询位置...</span>
+        </span>
+      </div>`;
+    }
+
+    // SSI 匹配结果行（含置信度 + 备选）
+    if (siteMatch && siteMatch.best) {
+      const b = siteMatch.best;
+      const confLabel = { high: '高', medium: '中', low: '低', none: '无' }[b.confidence] || '无';
+      const ambi = b.ambiguous ? '（最近两点难以区分）' : '';
+      const chips = (siteMatch.alternatives || []).map(a =>
+        `<span class="site-opt" data-site="${a.site.name}" style="cursor:pointer;background:var(--bg-card);border:1px solid var(--border);padding:4px 8px;border-radius:6px;font-size:12px;color:var(--primary);">${a.site.name} (${a.distKm.toFixed(2)}km)</span>`
+      ).join('');
+      gpsHtml += `<div class="preview-item" style="grid-column:span 2">
+        <span class="plbl">🏝 匹配潜点 (SSI)</span>
+        <span class="pval">
+          <strong id="ssi-site-name">${b.site.name}</strong>
+          <span style="margin-left:8px;font-size:0.9em;color:var(--text-muted);">距起点 ${b.distKm.toFixed(2)}km · 方位 ${b.bearing}° · 置信度:${confLabel}${ambi}</span>
+          ${chips ? '<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:6px">' + chips + '</div>' : ''}
         </span>
       </div>`;
     }
@@ -414,16 +479,33 @@ async function processFitFile(file) {
           </div>
         </div>
         ${!fitData._hasDepth ? '<p class="text-warning" style="margin-top:12px;font-size:13px">⚠ 未找到深度剖面数据，可能是文件版本较旧。基础信息已导入，请手动确认。</p>' : ''}
-        <button class="btn btn-primary" id="btn-save-import" style="margin-top:16px" ${gpsPoint ? 'disabled' : ''}>${gpsPoint ? '正在查询地理位置...' : '保存并继续编辑'}</button>
+        <button class="btn btn-primary" id="btn-save-import" style="margin-top:16px" ${gpsPoint && !siteMatch ? 'disabled' : ''}>${gpsPoint && !siteMatch ? '正在查询地理位置...' : '保存并继续编辑'}</button>
       </div>`;
+
+    // 备选潜点点击 → 切换选中
+    if (siteMatch && siteMatch.best) {
+      result.querySelectorAll('.site-opt').forEach(el => {
+        el.addEventListener('click', () => {
+          const name = el.dataset.site;
+          fitData.site = fitData.site || { waterType: 'salt' };
+          fitData.site.name = name;
+          const ssiName = $('ssi-site-name');
+          if (ssiName) ssiName.textContent = name;
+        });
+      });
+    }
 
     if (gpsPoint) {
       const locSpan = $('gps-location-name');
       if (locSpan) {
-        fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${gpsPoint.lat}&lon=${gpsPoint.lng}&zoom=18&addressdetails=1`, {
-          headers: { 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' }
-        })
-          .then(res => res.json())
+        // 优先走限流+缓存的地理编码服务；不可用时回退到原始请求
+        const geocode = (typeof DiveSiteFinder !== 'undefined' && DiveSiteFinder.osm)
+          ? DiveSiteFinder.osm.nominatimReverse(gpsPoint.lat, gpsPoint.lng)
+              .then(d => ({ address: { country: d.country, village: d.region }, display_name: d.displayName }))
+          : fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${gpsPoint.lat}&lon=${gpsPoint.lng}&zoom=18&addressdetails=1`, {
+              headers: { 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' }
+            }).then(res => res.json());
+        geocode
           .then(data => {
             let displayRegion = '';
             if (data && data.address) {
@@ -432,13 +514,11 @@ async function processFitFile(file) {
               const countryStr = a.country ? a.country.split(';')[0] : '中国';
               // 地点：取岛、镇、市、省级别，不要具体的地标(amenity)
               displayRegion = a.village || a.town || a.city_district || a.city || a.county || a.province || '';
-              
-              // 自动填充国家和地点到 fitData
-              fitData.site = {
-                name: displayRegion,
-                country: countryStr,
-                waterType: 'salt'
-              };
+
+              // 自动填充国家和地点到 fitData（保留 SSI 匹配到的潜点名）
+              fitData.site = fitData.site || { waterType: 'salt' };
+              fitData.site.country = countryStr;
+              if (!fitData.site.name) fitData.site.name = displayRegion;
 
               let fullName = a.amenity || a.leisure || a.tourism || displayRegion;
               if (fullName && countryStr) fullName += ', ' + countryStr;
@@ -826,14 +906,8 @@ function bindEditEvents(dive) {
       osmBtn.disabled = true;
       osmBtn.textContent = '查询中...';
       try {
-        const q = `[out:json];(node(around:5000,${lat},${lng})["sport"="scuba_diving"];way(around:5000,${lat},${lng})["sport"="scuba_diving"];node(around:5000,${lat},${lng})["scuba_diving:divespot"="yes"];);out tags;`;
-        const res = await fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(q));
-        const data = await res.json();
-        
-        const sites = [];
-        data.elements.forEach(el => {
-          if (el.tags && el.tags.name) sites.push(el.tags.name);
-        });
+        const matches = findNearbyDiveSites(lat, lng, 5);
+        const sites = matches.map(m => m.name);
         
         if (sites.length === 0) {
            showToast('附近 5km 内未找到已知潜点名称');
@@ -1288,7 +1362,7 @@ async function renderSettings(container) {
 
       <div class="section-card">
         <div class="section-title"><span class="section-icon">ℹ️</span>关于</div>
-        <div class="form-row"><span class="form-label">版本</span><span class="form-value text-muted">1.4.0 (极速批量导入)</span></div>
+        <div class="form-row"><span class="form-label">版本</span><span class="form-value text-muted">1.5.0 (支持 UDDF 导入与合并)</span></div>
         <div class="form-row"><span class="form-label">数据存储</span><span class="form-value text-muted">本地 IndexedDB</span></div>
         <div class="form-row"><span class="form-label">支持格式</span><span class="form-value text-muted">导入 FIT · 导出 UDDF</span></div>
       </div>
@@ -1306,12 +1380,16 @@ async function renderSettings(container) {
   });
 
   $('btn-export-all').addEventListener('click', async () => {
-    const dives = await DB.getAllDives();
-    const s = await DB.getSettings();
-    const xml = UDDFExporter.exportAll(dives, buildDiverInfo(s));
-    const dt  = new Date().toISOString().slice(0, 10);
-    UDDFExporter.downloadFile(xml, `dive_log_all_${dt}.uddf`);
-    showToast('📤 正在导出...');
+    try {
+      showToast('📤 正在生成数据...');
+      const dives = await DB.getAllDives();
+      const s = await DB.getSettings();
+      const xml = UDDFExporter.exportAll(dives, buildDiverInfo(s));
+      const dt  = new Date().toISOString().slice(0, 10);
+      UDDFExporter.downloadFile(xml, `dive_log_all_${dt}.uddf`);
+    } catch (err) {
+      alert('导出失败: ' + err.message + '\n' + err.stack);
+    }
   });
 
   // 备份 JSON
@@ -1518,13 +1596,30 @@ async function handleBatchImport(e) {
       const min = String(dDate.getMinutes()).padStart(2, '0');
       const timeStr = `${yyyy}${mm}${dd}_${hh}${min}`;
       
-      const gps = dive.startLat ? true : (dive.profile && dive.profile.find(p => p.lat !== undefined));
-      
+      // 先用本地 SSI 潜点库即时匹配（离线、快），国家/地区交给后台补全
+      let gps = dive.startLat && dive.startLng
+        ? { lat: dive.startLat, lng: dive.startLng }
+        : (typeof DiveSiteFinder !== 'undefined' ? DiveSiteFinder.resolveStartGps(dive.profile) : null);
+      if (!gps) {
+        const p = dive.profile && dive.profile.find(x => x.lat !== undefined);
+        if (p) gps = { lat: p.lat, lng: p.lng };
+      }
+
+      let siteName = '';
+      let siteCountry = '中国';
+      if (gps && typeof DiveSiteFinder !== 'undefined') {
+        const m = DiveSiteFinder.matchDiveSite(gps.lat, gps.lng);
+        if (m && m.best && m.best.confidence !== 'none') {
+          siteName = m.best.site.name;
+          if (m.best.site.countryZh) siteCountry = m.best.site.countryZh;
+        }
+      }
+
       // 临时命名，并设置后台任务标志位
-      dive.site = { 
-        name: gps ? '正在获取位置...' : timeStr, 
-        country: '中国', 
-        waterType: 'salt' 
+      dive.site = {
+        name: gps ? (siteName || '正在获取位置...') : timeStr,
+        country: siteCountry,
+        waterType: 'salt'
       };
       
       if (gps) {
@@ -1574,12 +1669,17 @@ async function startBackgroundGeocoding() {
       
       const dive = pending[0]; // 拿第一条出来处理
       
-      let lat = dive.startLat;
-      let lng = dive.startLng;
-      if (!lat) {
+      // 优先用降噪后的起点 GPS（首批聚集点中位数），再回退 session/首个有效点
+      let gps = (typeof DiveSiteFinder !== 'undefined')
+        ? DiveSiteFinder.resolveStartGps(dive.profile)
+        : null;
+      if (!gps && dive.startLat) gps = { lat: dive.startLat, lng: dive.startLng };
+      if (!gps) {
         const p = dive.profile && dive.profile.find(x => x.lat !== undefined);
-        if (p) { lat = p.lat; lng = p.lng; }
+        if (p) gps = { lat: p.lat, lng: p.lng };
       }
+      const lat = gps && gps.lat;
+      const lng = gps && gps.lng;
       
       let standardName = dive.site.name; // fallback
       
@@ -1588,35 +1688,22 @@ async function startBackgroundGeocoding() {
         let displayRegion = '';
         let siteName = '';
         
-        // 1. 获取省市
+        // 1. 获取省市（走限流+缓存队列，避免触发 Nominatim 反爬）
         try {
-          const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`, {
-            headers: { 'Accept-Language': 'zh-CN', 'User-Agent': 'Diving-Log-Viewer' }
-          });
-          const data = await res.json();
-          if (data && data.address) {
-            const a = data.address;
-            countryStr = a.country ? a.country.split(';')[0] : '中国';
-            displayRegion = a.village || a.town || a.city_district || a.city || a.county || a.province || '';
-            let fullName = a.amenity || a.leisure || a.tourism || displayRegion;
-            if (fullName && countryStr) siteName = fullName; // fallback site name
+          const geo = (typeof DiveSiteFinder !== 'undefined' && DiveSiteFinder.osm)
+            ? await DiveSiteFinder.osm.nominatimReverse(lat, lng)
+            : null;
+          if (geo) {
+            countryStr = geo.country || '中国';
+            displayRegion = geo.region || '';
           }
         } catch (e) { console.error('Nominatim failed', e); }
         
-        await new Promise(r => setTimeout(r, 1500)); // 限流
-        
-        // 2. 获取具体潜点
-        try {
-          const q = `[out:json];(node(around:5000,${lat},${lng})["sport"="scuba_diving"];way(around:5000,${lat},${lng})["sport"="scuba_diving"];node(around:5000,${lat},${lng})["scuba_diving:divespot"="yes"];);out tags;`;
-          const res = await fetch('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(q));
-          const data = await res.json();
-          if (data && data.elements && data.elements.length > 0) {
-            siteName = data.elements[0].tags.name || siteName;
-          }
-        } catch (e) { console.error('Overpass failed', e); }
-        
-        await new Promise(r => setTimeout(r, 1500)); // 限流
-        
+        // 2. 获取具体潜点 (本地 SSI 潜点库，离线)
+        const m = (typeof DiveSiteFinder !== 'undefined')
+          ? DiveSiteFinder.matchDiveSite(lat, lng, { maxKm: 5 })
+          : null;
+        if (m && m.best && m.best.confidence !== 'none') siteName = m.best.site.name;
         // 3. 组合命名
         const dDate = new Date(dive.startTime);
         const yyyy = dDate.getFullYear();
@@ -1655,10 +1742,74 @@ async function startBackgroundGeocoding() {
   }
 }
 
+// ═══════════════════════════════════════════
+//  UDDF 导入与智能合并
+// ═══════════════════════════════════════════
+async function handleUddfImport(e) {
+  const files = e.target.files;
+  if (!files || files.length === 0) return;
+  
+  const progObj = $('global-progress');
+  const progFill = $('global-progress-fill');
+  const progText = $('global-progress-text');
+  
+  progObj.classList.remove('hidden');
+  progText.textContent = `解析 UDDF...`;
+  progFill.style.width = '0%';
+
+  const existingDives = await DB.getAllDives();
+  const existingMap = new Map();
+  existingDives.forEach(d => existingMap.set(d.startTime, d));
+  
+  let newCount = 0;
+  let updatedCount = 0;
+  let skipped = 0;
+
+  for (let i = 0; i < files.length; i++) {
+    try {
+      const uddfDives = await UDDFParser.parse(files[i]);
+      
+      for (const dive of uddfDives) {
+        const existing = existingMap.get(dive.startTime);
+        
+        if (existing) {
+          // 智能覆盖策略
+          const importedTime = dive.updatedAt || 0;
+          const localTime = existing.updatedAt || 0;
+          
+          if (importedTime > localTime) {
+            // 导入版本更新，覆盖本地
+            dive.id = existing.id; // 保持原有 ID
+            await DB.saveDive(dive);
+            updatedCount++;
+          } else {
+            // 本地版本较新，或无更新时间（防覆盖），跳过
+            skipped++;
+          }
+        } else {
+          // 完全新记录
+          dive.id = generateUUID();
+          await DB.saveDive(dive);
+          newCount++;
+        }
+      }
+    } catch(err) {
+      console.error('Failed to parse UDDF file:', files[i].name, err);
+      showToast('❌ UDDF 解析失败');
+    }
+    progFill.style.width = Math.round(((i + 1) / files.length) * 100) + '%';
+  }
+  
+  progText.textContent = `导入完成：新增 ${newCount}，更新 ${updatedCount}，跳过 ${skipped}`;
+  setTimeout(() => progObj.classList.add('hidden'), 3000);
+  
+  navigate('home');
+}
+
 function init() {
   // 注册 Service Worker
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=7', { updateViaCache: 'none' }).catch(() => {});
   }
 
   // 全局事件
