@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dive-log-v12';
+const CACHE_NAME = 'dive-log-v15';
 
 const PRECACHE_ASSETS = [
   './',
@@ -12,6 +12,8 @@ const PRECACHE_ASSETS = [
   './js/uddf-parser.js',
   './js/fit-exporter.js',
   './js/uddf-exporter.js',
+  './js/guide-data.js',
+  './js/guide.js',
   './js/app.js',
   './vendor/leaflet/leaflet.css',
   './vendor/leaflet/leaflet.js',
@@ -27,9 +29,20 @@ const PRECACHE_ASSETS = [
 
 self.addEventListener('install', e => {
   e.waitUntil(
-    caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(PRECACHE_ASSETS))
-      .then(() => self.skipWaiting())
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      await Promise.allSettled(
+        PRECACHE_ASSETS.map(async url => {
+          try {
+            const resp = await fetch(url);
+            if (resp.ok) await cache.put(url, resp);
+          } catch (err) {
+            console.warn('SW precache skip:', url, err.message);
+          }
+        })
+      );
+      self.skipWaiting();
+    })()
   );
 });
 

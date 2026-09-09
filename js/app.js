@@ -139,6 +139,7 @@ function navigate(page, params = {}) {
     case 'edit':     renderEdit(container, params.id); break;
     case 'chart':    renderChart(container, params.id); break;
     case 'settings': renderSettings(container); break;
+    case 'guide':    renderGuide(container); break;
     default:         renderHome(container);
   }
 
@@ -157,6 +158,7 @@ function updateHeader(page, params) {
     edit:     { title: '编辑潜水记录',   back: true,  fab: false, settings: false },
     chart:    { title: '深度剖面',       back: true,  fab: false, settings: false },
     settings: { title: '设置',           back: true,  fab: false, settings: false },
+    guide:    { title: '潜水手册',       back: true,  fab: false, settings: false },
   };
 
   const cfg = pages[page] || pages.home;
@@ -164,6 +166,12 @@ function updateHeader(page, params) {
   back.classList.toggle('hidden', !cfg.back);
   fab.classList.toggle('hidden', !cfg.fab);
   settingsBtn.classList.toggle('hidden', !cfg.settings);
+}
+
+// 绑定"潜水手册"入口按钮
+function bindGuideEntry() {
+  const btn = $('btn-open-guide');
+  if (btn) btn.addEventListener('click', () => navigate('guide'));
 }
 
 // ═══════════════════════════════════════════
@@ -1391,6 +1399,13 @@ async function renderSettings(container) {
     <div class="settings-page">
 
       <div class="section-card">
+        <div class="section-title"><span class="section-icon">📖</span>潜水手册</div>
+        <div style="padding:16px">
+          <button class="btn btn-secondary" id="btn-open-guide">✋ 常用手势 · 🤝 潜伴检查</button>
+        </div>
+      </div>
+
+      <div class="section-card">
         <div class="section-title"><span class="section-icon">👤</span>潜水员信息</div>
         <div class="form-row">
           <span class="form-label">姓名</span>
@@ -1474,6 +1489,8 @@ async function renderSettings(container) {
       </div>
 
     </div>`;
+
+  bindGuideEntry();
 
   $('btn-save-settings').addEventListener('click', async () => {
     await Promise.all([
@@ -1978,7 +1995,15 @@ async function processUddfFiles(files) {
 function init() {
   // 注册 Service Worker
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js?v=8', { updateViaCache: 'none' }).catch(() => {});
+    navigator.serviceWorker.register('./sw.js?v=9', { updateViaCache: 'none' }).catch(() => {});
+
+    // 新版 SW 接管后自动刷新，确保一次刷新即可看到最新内容
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (refreshing) return;
+      refreshing = true;
+      window.location.reload();
+    });
   }
 
   // 全局事件

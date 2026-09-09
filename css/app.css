@@ -690,7 +690,7 @@ textarea.form-input {
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
 
-/* ������ View Toggle & Map ������ */
+/* ������ View Toggle & Map ������ */
 .view-toggle {
   display: flex;
   background: var(--card-bg);
@@ -739,7 +739,7 @@ textarea.form-input {
 }
 
 
-/* ������ Global Progress Bar ������ */
+/* ������ Global Progress Bar ������ */
 #global-progress {
   position: fixed;
   top: calc(var(--header-h) + var(--safe-top));
@@ -775,5 +775,259 @@ textarea.form-input {
   font-size: 11px;
   color: var(--text-muted);
   text-align: center;
+}
+
+/* ═══════════════════════════════════════════
+   潜水手册 (Guide) 页面
+   ═══════════════════════════════════════════ */
+.guide-page {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* Tabs */
+.guide-tabs {
+  display: flex;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+.guide-tab {
+  flex: 1;
+  padding: 12px 0;
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: 14px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: all 0.2s;
+}
+.guide-tab.active {
+  background: var(--primary-glow);
+  color: var(--primary);
+}
+
+.guide-note {
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.2);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  font-size: 13px;
+  color: var(--info);
+  line-height: 1.5;
+}
+.guide-section-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--primary);
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.guide-section-title .guide-sub {
+  font-size: 12px;
+  color: var(--text-muted);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+/* Sign search */
+.sign-search {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 4px 14px;
+}
+.sign-search .form-input { text-align: left; }
+
+/* Sign groups by category */
+.sign-group { margin-top: 8px; }
+.sign-group-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  margin: 0 0 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.sign-group-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--primary-glow);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+}
+.sign-group .guide-section-title { margin: 14px 0 8px; }
+.sign-group .guide-section-title:first-child { margin-top: 0; }
+.sign-group + .sign-group { margin-top: 22px; }
+
+/* Sign cards grid */
+.sign-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 12px;
+}
+.sign-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 12px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  animation: slideIn 0.3s ease both;
+}
+.sign-img {
+  width: 96px;
+  height: 96px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 8px;
+}
+.sign-img svg { width: 96px; height: 96px; }
+.sign-name { font-size: 14px; font-weight: 600; color: var(--text); }
+.sign-en { font-size: 11px; color: var(--primary-dim); margin-top: 2px; }
+.sign-desc { font-size: 12px; color: var(--text-muted); line-height: 1.5; margin-top: 8px; }
+
+/* Buddy check */
+.buddy-intro { text-align: center; }
+.buddy-title { font-size: 20px; font-weight: 700; color: var(--primary); }
+.buddy-sub { font-size: 13px; color: var(--text-muted); margin-top: 4px; }
+
+.buddy-mnemonic {
+  display: flex;
+  justify-content: center;
+  gap: 14px;
+  margin: 4px 0;
+}
+.buddy-mnemonic span {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--primary-glow);
+  border: 1px solid var(--border-focus);
+  color: var(--primary);
+  font-size: 22px;
+  font-weight: 700;
+  box-shadow: var(--glow);
+}
+
+.buddy-cards { display: flex; flex-direction: column; gap: 12px; }
+.buddy-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.buddy-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(0, 200, 232, 0.04);
+}
+.buddy-letter {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--primary), var(--primary-dim));
+  color: var(--bg-deep);
+  font-size: 20px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.buddy-name { font-size: 15px; font-weight: 600; color: var(--text); }
+.buddy-en { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
+.buddy-items { list-style: none; padding: 8px 16px 14px; }
+.buddy-items li {
+  position: relative;
+  padding: 7px 0 7px 22px;
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.5;
+  border-bottom: 1px solid var(--border);
+}
+.buddy-items li:last-child { border-bottom: none; }
+.buddy-items li::before {
+  content: '✓';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  color: var(--success);
+  font-weight: 700;
+  font-size: 13px;
+}
+
+/* Pre-dive checklist */
+.check-list {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.check-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.check-item:last-child { border-bottom: none; }
+.check-item:active { background: var(--border); }
+.check-item input { display: none; }
+.check-box {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  margin-top: 1px;
+  border-radius: var(--radius-xs);
+  border: 2px solid var(--border-focus);
+  background: var(--bg-input);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.2s;
+}
+.check-item input:checked + .check-box {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+.check-item input:checked + .check-box::after {
+  content: '✓';
+  color: var(--bg-deep);
+  font-size: 14px;
+  font-weight: 700;
+}
+.check-text { font-size: 13px; color: var(--text); line-height: 1.5; }
+.check-item input:checked ~ .check-text {
+  color: var(--text-dim);
+  text-decoration: line-through;
 }
 
