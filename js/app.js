@@ -305,11 +305,13 @@ function initHomeMap() {
 
   const bounds = L.latLngBounds();
   let hasMarkers = false;
+  const diveCoords = [];
 
   State.dives.forEach(dive => {
     const gps = dive.startLat ? { lat: dive.startLat, lng: dive.startLng } : (dive.profile && dive.profile.find(p => p.lat !== undefined));
     if (gps) {
       hasMarkers = true;
+      diveCoords.push(gps);
       const marker = L.marker([gps.lat, gps.lng]).addTo(map);
       bounds.extend([gps.lat, gps.lng]);
       
@@ -323,9 +325,51 @@ function initHomeMap() {
     }
   });
 
+  // 渲染丽贝岛附近潜点（若与潜水记录重合则由潜水记录覆盖）
+  if (typeof DIVE_SITES_DB !== 'undefined') {
+    const kohLipeSites = DIVE_SITES_DB.filter(s => s._source === 'koh-lipe');
+    const siteBounds = L.latLngBounds();
+    kohLipeSites.forEach(site => {
+      const overlapped = diveCoords.some(c => haversineKm(c.lat, c.lng, site.lat, site.lng) < 0.15);
+      if (overlapped) return;
+      const siteMarker = L.circleMarker([site.lat, site.lng], {
+        radius: 6,
+        color: '#00c8e8',
+        weight: 2,
+        fillColor: '#00c8e8',
+        fillOpacity: 0.45
+      }).addTo(map);
+      siteBounds.extend([site.lat, site.lng]);
+      const popupHtml = `
+        <div class="map-popup-title">${site.name}</div>
+        <div class="map-popup-text">平均深度: ${site.avgDepth} m | 能见度: ${site.avgVis != null ? site.avgVis + ' m' : '—'}</div>
+        <div class="map-popup-text">评分: ★${site.avgRating} | 潜次: ${site.loggedDives.toLocaleString()}</div>
+      `;
+      siteMarker.bindPopup(popupHtml);
+    });
+    if (!hasMarkers && siteBounds.isValid()) {
+      map.fitBounds(siteBounds, { padding: [30, 30] });
+    }
+  }
+
   if (hasMarkers) {
     map.fitBounds(bounds, { padding: [30, 30] });
   }
+
+  // 快捷定位到丽贝岛按钮
+  const KohLipeControl = L.Control.extend({
+    options: { position: 'topright' },
+    onAdd() {
+      const btn = L.DomUtil.create('button', 'leaflet-bar');
+      btn.type = 'button';
+      btn.textContent = '📍 丽贝岛';
+      btn.style.cssText = 'background:#0d1f36;color:#00c8e8;border:1px solid #00c8e8;border-radius:6px;padding:4px 8px;font-size:12px;font-weight:600;cursor:pointer;';
+      L.DomEvent.disableClickPropagation(btn);
+      btn.onclick = () => map.setView([6.495, 99.31], 13);
+      return btn;
+    }
+  });
+  new KohLipeControl().addTo(map);
 
   // 延迟触发 resize 防止容器尺寸未及时更新导致灰屏
   setTimeout(() => {
@@ -1401,7 +1445,7 @@ async function renderSettings(container) {
       <div class="section-card">
         <div class="section-title"><span class="section-icon">📖</span>潜水手册</div>
         <div style="padding:16px">
-          <button class="btn btn-secondary" id="btn-open-guide">✋ 常用手势 · 🤝 潜伴检查</button>
+          <button class="btn btn-secondary" id="btn-open-guide">✋ 手势 · 🤝 潜伴检查 · 🐠 生物图鉴</button>
         </div>
       </div>
 
@@ -1956,6 +2000,23 @@ async function processUddfFiles(files) {
       const uddfDives = await UDDFParser.parse(files[i]);
       
       for (const dive of uddfDives) {
+        // 若潜点名称为空或为默认占位名称，尝试根据 GPS 自动匹配最近潜点
+        if (!dive.site?.name || dive.site.name === '未知潜点' || dive.site.name === '导入的UDDF记录' || dive.site.name === '未设置潜点') {
+          const gps = (dive.startLat != null && dive.startLng != null)
+            ? { lat: dive.startLat, lng: dive.startLng }
+            : (dive.profile && dive.profile.find(p => p.lat !== undefined));
+          if (gps) {
+            const nearest = findNearestDiveSite(gps.lat, gps.lng, 5);
+            if (nearest) {
+              dive.site = dive.site || {};
+              dive.site.name = nearest.name;
+              if (!dive.site.country && (nearest.countryZh || nearest.country)) {
+                dive.site.country = nearest.countryZh || nearest.country;
+              }
+            }
+          }
+        }
+
         const existing = existingMap.get(dive.startTime);
         
         if (existing) {

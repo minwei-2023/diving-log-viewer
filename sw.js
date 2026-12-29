@@ -1,4 +1,4 @@
-const CACHE_NAME = 'dive-log-v15';
+const CACHE_NAME = 'dive-log-v24';
 
 const PRECACHE_ASSETS = [
   './',
